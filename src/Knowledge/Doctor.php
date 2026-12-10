@@ -125,6 +125,13 @@ final class Doctor {
       ? self::row('pack', 'ok', 'the workflow pack is installed (.claude/skills)')
       : self::row('pack', 'warn', 'The workflow pack is not installed: `droost init`.');
 
+    // CODEX'S HOOKS (1.4.0): wired by init, and run by Codex only once a
+    // person has reviewed them, which no file here can show.
+    $codex = json_decode((string) @file_get_contents($root . '/' . PackManifest::CODEX_HOOKS), TRUE);
+    $rows[] = is_array($codex) && str_contains((string) json_encode($codex), 'droost-guard')
+      ? self::row('codex hooks', 'ok', sprintf('the guard is wired in %s; Codex runs it once you have trusted the project and reviewed the hooks (`/hooks` in Codex)', PackManifest::CODEX_HOOKS))
+      : self::row('codex hooks', 'warn', sprintf('The guard is not wired for Codex (%s): `droost init`. Until then a Codex run is advisory.', PackManifest::CODEX_HOOKS));
+
     $mcp = @file_get_contents($root . '/.mcp.json');
     $decoded = is_string($mcp) ? json_decode($mcp, TRUE) : NULL;
     $servers = is_array($decoded) && is_array($decoded['mcpServers'] ?? NULL) ? $decoded['mcpServers'] : [];

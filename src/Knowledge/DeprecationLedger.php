@@ -61,8 +61,7 @@ final class DeprecationLedger {
    *   The row, or NULL when the symbol is not deprecated in the ledger.
    */
   public function lookup(string $symbol): ?array {
-    $this->load();
-    return $this->index[$symbol] ?? NULL;
+    return $this->load()[$symbol] ?? NULL;
   }
 
   /**
@@ -77,12 +76,12 @@ final class DeprecationLedger {
    *   The matching rows, capped at $limit.
    */
   public function search(string $fragment, int $limit = 25): array {
-    $this->load();
-    if ($fragment === '' || $this->index === NULL) {
+    $index = $this->load();
+    if ($fragment === '') {
       return [];
     }
     $out = [];
-    foreach ($this->index as $symbol => $row) {
+    foreach ($index as $symbol => $row) {
       if (stripos($symbol, $fragment) !== FALSE) {
         $out[] = $row;
         if (count($out) >= $limit) {
@@ -101,10 +100,10 @@ final class DeprecationLedger {
    *   or absent).
    */
   public function stats(): array {
-    $this->load();
+    $index = $this->load();
     return [
       'major' => $this->coreMajor,
-      'rows' => count($this->index ?? []),
+      'rows' => count($index),
       'schema' => $this->meta['schema'] ?? NULL,
       'core_version' => $this->meta['core_version'] ?? NULL,
     ];
@@ -112,31 +111,38 @@ final class DeprecationLedger {
 
   /**
    * Lazily loads the running major's dataset (empty on any miss).
+   *
+   * @return array<string, array<array-key, mixed>>
+   *   The rows keyed by symbol.
    */
-  private function load(): void {
+  private function load(): array {
     if ($this->index !== NULL) {
-      return;
+      return $this->index;
     }
-    $this->index = [];
+    $index = [];
+    $this->index = $index;
     if ($this->coreMajor === '') {
-      return;
+      return $index;
     }
     $path = $this->dataDir . '/' . $this->coreMajor . '.json';
     $raw = @file_get_contents($path);
     if (!is_string($raw)) {
-      return;
+      return $index;
     }
     $data = json_decode($raw, TRUE);
     if (!is_array($data)) {
-      return;
+      return $index;
     }
     $this->meta = is_array($data['_meta'] ?? NULL) ? $data['_meta'] : [];
     $rows = is_array($data['deprecations'] ?? NULL) ? $data['deprecations'] : [];
     foreach ($rows as $row) {
       if (is_array($row) && isset($row['symbol']) && is_string($row['symbol'])) {
-        $this->index[$row['symbol']] = $row;
+        $index[$row['symbol']] = $row;
       }
     }
+    $this->index = $index;
+
+    return $index;
   }
 
 }

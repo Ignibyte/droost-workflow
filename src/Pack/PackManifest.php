@@ -56,6 +56,11 @@ final class PackManifest {
   public const string GUARD_ENTRY = 'bin/droost-guard';
 
   /**
+   * Codex's hooks file for a project, where init wires the guard for Codex.
+   */
+  public const string CODEX_HOOKS = '.codex/hooks.json';
+
+  /**
    * Where an earlier init copied the guard, relative to the project.
    */
   public const string LEGACY_GUARD = '.claude/hooks/droost-workflow-guard.php';

@@ -313,7 +313,7 @@ final class WorkflowFacade {
       // the session declared: the wall and the phase guard are Claude Code
       // hooks, and a host without pre-tool hooks holds `hard` with nothing.
       // Said here so a report never claims a discipline the host never had.
-      'enforcement' => $this->enforcementOnHost($state),
+      'enforcement' => $this->enforcementOnHost($state, $projectRoot),
       'effective_mode' => $state->effectiveMode()->value,
       'current_phase' => $state->currentPhase?->value,
       // The judgment half of the record: whether the checkpoint is armed,
@@ -391,21 +391,29 @@ final class WorkflowFacade {
    * The enforcement a run requested, and what it amounts to on its host.
    *
    * Enforcement is the harness hooks — the write wall, the plan-phase guard,
-   * the mid-phase stop challenge — and those are Claude Code hooks. The
-   * declared task surface is the best proxy for the host the session runs
-   * in: `claude-code` runs the pack's hooks; `codex`, `other` and `none` have
-   * no pre-tool hook to run them, so `hard` there is ADVISORY — the briefs
-   * carry the rules as instructions, and the gates still hold the run
-   * server-side, but nothing stops an out-of-phase edit. An undeclared
-   * surface is reported as requested, with the caveat.
+   * the mid-phase stop challenge — and a host has them only when its hooks
+   * can refuse a tool call. The declared task surface is the best proxy for
+   * the host the session runs in: `claude-code` runs the pack's hooks;
+   * `other` and `none` have no pre-tool hook to run them, so `hard` there is
+   * ADVISORY — the briefs carry the rules as instructions, and the gates
+   * still hold the run server-side, but nothing stops an out-of-phase edit.
+   * An undeclared surface is reported as requested, with the caveat.
+   *
+   * `codex` runs them too, and is held to more before status says so. Codex
+   * runs a project's hooks only once a person has trusted the project and
+   * reviewed each hook, so a hooks file that names the guard is a claim. The
+   * run is called enforced when the guard's own diary holds a row Codex's
+   * hook wrote for it, and advisory until then, with what is missing.
    *
    * @param \Droost\Workflow\State\RunState $state
    *   The run.
+   * @param string $projectRoot
+   *   The repository.
    *
    * @return array{requested: string, effective: string, reason: string}
    *   The requested level, the effective one, and why.
    */
-  private function enforcementOnHost(RunState $state): array {
+  private function enforcementOnHost(RunState $state, string $projectRoot): array {
     $requested = $state->enforcement->value;
     if ($requested === 'off') {
       return ['requested' => 'off', 'effective' => 'off', 'reason' => 'the lever turned enforcement off'];
@@ -419,6 +427,44 @@ final class WorkflowFacade {
     }
     if ($state->tasks === 'claude-code') {
       return ['requested' => $requested, 'effective' => $requested, 'reason' => 'the declared host runs the pack hooks'];
+    }
+    if ($state->tasks === 'codex') {
+      $held = 'The gates still hold the run server-side and the briefs carry the rules as instructions, but an '
+        . 'out-of-phase edit is not stopped.';
+      foreach (self::CODEX_WALLS as $mode) {
+        if (!self::guardWired($projectRoot, $mode, 'codex')) {
+          return [
+            'requested' => $requested,
+            'effective' => 'advisory',
+            'reason' => sprintf(
+              'the declared host surface (codex) has no hook calling droost\'s guard for %s: %s does not wire it '
+              . '(`droost init` writes it). %s',
+              $mode,
+              PackManifest::CODEX_HOOKS,
+              $held,
+            ),
+          ];
+        }
+      }
+      $seen = self::codexGuardCalls($projectRoot, $state->runId);
+      if ($seen === 0) {
+        return [
+          'requested' => $requested,
+          'effective' => 'advisory',
+          'reason' => sprintf(
+            'the declared host surface (codex) has droost\'s guard wired in %s, and no call from Codex\'s hooks is on '
+            . 'record for this run. Codex runs a project\'s hooks only once the OPERATOR has trusted the project and '
+            . 'reviewed the hooks (`/hooks` in Codex), and again after `droost init` changes one. %s',
+            PackManifest::CODEX_HOOKS,
+            $held,
+          ),
+        ];
+      }
+      return [
+        'requested' => $requested,
+        'effective' => $requested,
+        'reason' => sprintf('the declared host (codex) runs the pack hooks: %d guard call(s) from Codex\'s hooks are on record for this run', $seen),
+      ];
     }
     return [
       'requested' => $requested,
@@ -1717,18 +1763,55 @@ final class WorkflowFacade {
   }
 
   /**
-   * Whether the project's Claude Code settings wire the guard for a mode.
+   * The guard modes a Codex run is walled by: edits, the shell, the stop.
+   */
+  private const array CODEX_WALLS = ['pre-tool-use', 'operator-commands', 'stop'];
+
+  /**
+   * How many guard calls Codex's hooks made in a run, by the guard's diary.
+   *
+   * The guard writes a row for every call a hook hands it, in the state
+   * directory, which is not the agent's to write; a row from Codex's hooks
+   * says so (`harness: codex`). The diary is kept whole for the run and
+   * archived with it, so the count is the run's at any point in it.
+   *
+   * @param string $projectRoot
+   *   The repository.
+   * @param string $runId
+   *   The run.
+   *
+   * @return int
+   *   The rows.
+   */
+  private static function codexGuardCalls(string $projectRoot, string $runId): int {
+    $path = rtrim($projectRoot, '/') . '/' . RunStateStore::resolveStateDir($projectRoot) . '/guard-calls.jsonl';
+    $seen = 0;
+    foreach (@file($path, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES) ?: [] as $line) {
+      $row = json_decode($line, TRUE);
+      if (is_array($row) && ($row['run'] ?? NULL) === $runId && ($row['harness'] ?? NULL) === 'codex') {
+        $seen++;
+      }
+    }
+    return $seen;
+  }
+
+  /**
+   * Whether a harness's hooks file wires the guard for a mode.
    *
    * @param string $projectRoot
    *   The repository.
    * @param string $mode
    *   The guard mode.
+   * @param string $harness
+   *   The harness: claude (.claude/settings.json) or codex
+   *   (.codex/hooks.json).
    *
    * @return bool
    *   TRUE when a hook command runs droost's guard in that mode.
    */
-  public static function guardWired(string $projectRoot, string $mode): bool {
-    $settings = json_decode((string) @file_get_contents(rtrim($projectRoot, '/') . '/.claude/settings.json'), TRUE);
+  public static function guardWired(string $projectRoot, string $mode, string $harness = 'claude'): bool {
+    $file = $harness === 'codex' ? PackManifest::CODEX_HOOKS : '.claude/settings.json';
+    $settings = json_decode((string) @file_get_contents(rtrim($projectRoot, '/') . '/' . $file), TRUE);
     $hooks = is_array($settings) && is_array($settings['hooks'] ?? NULL) ? $settings['hooks'] : [];
     foreach ($hooks as $entries) {
       foreach (is_array($entries) ? $entries : [] as $entry) {

@@ -94,6 +94,7 @@ final class PackMaterializer {
     // lever file and the AGENTS.md block that says the pipeline is
     // enforced: exit 2, that claim on disk, and no guard wired.
     $this->assertSettingsCanBeMerged($root);
+    $this->assertSettingsCanBeMerged($root, PackManifest::CODEX_HOOKS);
     // AND EACH DIRECTORY MARKED AS IT IS MADE. The marker that says a
     // directory is droost's was planted after every file was written, so
     // an init killed in between left its directories unmarked and the next
@@ -214,6 +215,7 @@ final class PackMaterializer {
       ? $report->withKept(AgentsBlock::FILE)
       : $report->withWritten(AgentsBlock::FILE);
     $report = $this->wireClaudeSettings($root, $report);
+    $report = $this->wireCodexHooks($root, $report);
     // The copy an earlier init made, which nothing calls once the hooks name
     // the package's guard: left behind, it would read as the enforcement
     // while enforcing nothing.
@@ -248,11 +250,6 @@ final class PackMaterializer {
     string $root,
     InitReport $report,
   ): InitReport {
-    $relative = '.claude/settings.json';
-    $path = $root . '/' . $relative;
-    $settings = $this->assertSettingsCanBeMerged($root);
-    $raw = is_file($path) ? (string) file_get_contents($path) : '';
-
     // Anchor the script to $CLAUDE_PROJECT_DIR, not a bare relative path.
     // Claude Code runs a hook from the invoking tool's cwd, and the agent's
     // Bash tool persists a cwd that moves the moment it runs `cd` — after
@@ -350,6 +347,100 @@ final class PackMaterializer {
       ],
     ];
 
+    return $this->mergeGuardHooks($root, $report, '.claude/settings.json', $wanted);
+  }
+
+  /**
+   * Wires the enforcement guard into .codex/hooks.json.
+   *
+   * Codex runs a project's hooks before a tool call and refuses the call on
+   * exit 2 with a reason, as Claude Code does, so the same guard holds it:
+   * `--harness=codex` has the guard translate Codex's payload. Five entries,
+   * not nine. Codex has one editing tool (`apply_patch`, a patch that can
+   * write several files, each judged), no question dialog (an operator's yes
+   * is given in a terminal there), and its subagents are not Claude Code's.
+   *
+   * WIRED IS NOT RUNNING. Codex loads a project's hooks only when a person
+   * has trusted the project, and runs each only once they have reviewed it
+   * (`/hooks` in Codex), again after its command changes. Nothing this file
+   * writes can do that for them, so the report says it, and status calls a
+   * Codex run enforced only once the guard's own diary shows Codex's hook ran
+   * in it.
+   *
+   * @param string $root
+   *   The project root.
+   * @param \Droost\Workflow\Pack\InitReport $report
+   *   The report so far.
+   *
+   * @return \Droost\Workflow\Pack\InitReport
+   *   The report, extended.
+   *
+   * @throws \Droost\Workflow\Pack\PackError
+   *   When an existing hooks.json cannot be parsed, or the write fails.
+   */
+  private function wireCodexHooks(string $root, InitReport $report): InitReport {
+    $guard = 'php "' . $this->guardEntry($root, 'codex') . '"';
+    $wanted = [
+      // Codex names its editing tool `apply_patch`, whatever the patch does.
+      ['PreToolUse', [
+        'matcher' => '^apply_patch$',
+        'hooks' => [['type' => 'command', 'command' => $guard . ' pre-tool-use --harness=codex']],
+      ],
+      ],
+      // Its shell, by either of Codex's shell tools, is `Bash` to a hook.
+      ['PreToolUse', [
+        'matcher' => '^Bash$',
+        'hooks' => [['type' => 'command', 'command' => $guard . ' operator-commands --harness=codex']],
+      ],
+      ],
+      // Recording only, as for Claude Code: the browser a run looked through.
+      ['PreToolUse', [
+        'matcher' => '^mcp__.*',
+        'hooks' => [['type' => 'command', 'command' => $guard . ' record --harness=codex']],
+      ],
+      ],
+      ['Stop', [
+        'hooks' => [['type' => 'command', 'command' => $guard . ' stop --harness=codex']],
+      ],
+      ],
+      // Guidance after the call, and the record of what a generator wrote.
+      ['PostToolUse', [
+        'matcher' => '^(Bash|apply_patch)$',
+        'hooks' => [['type' => 'command', 'command' => $guard . ' nudge --harness=codex']],
+      ],
+      ],
+    ];
+
+    return $this->mergeGuardHooks($root, $report, PackManifest::CODEX_HOOKS, $wanted);
+  }
+
+  /**
+   * Merges guard entries into a harness's hooks file.
+   *
+   * Claude Code's settings.json and Codex's hooks.json keep hooks in the
+   * same shape (`hooks.<Event>[]`, each a matcher and its hooks), so one
+   * merge writes both.
+   *
+   * @param string $root
+   *   The project root.
+   * @param \Droost\Workflow\Pack\InitReport $report
+   *   The report so far.
+   * @param string $relative
+   *   The file, relative to the project.
+   * @param list<array{string, array{matcher?: string, hooks: list<array{type: string, command: string}>}}> $wanted
+   *   The entries, as (event, entry) pairs.
+   *
+   * @return \Droost\Workflow\Pack\InitReport
+   *   The report, extended.
+   *
+   * @throws \Droost\Workflow\Pack\PackError
+   *   When the existing file cannot be parsed, or the write fails.
+   */
+  private function mergeGuardHooks(string $root, InitReport $report, string $relative, array $wanted): InitReport {
+    $path = $root . '/' . $relative;
+    $settings = $this->assertSettingsCanBeMerged($root, $relative);
+    $raw = is_file($path) ? (string) file_get_contents($path) : '';
+
     $changed = FALSE;
     $hooks = is_array($settings['hooks'] ?? NULL) ? $settings['hooks'] : [];
     foreach ($wanted as [$event, $entry]) {
@@ -414,6 +505,8 @@ final class PackMaterializer {
    *
    * @param string $root
    *   The project root.
+   * @param string $relative
+   *   The harness's hooks file, relative to the project.
    *
    * @return array<array-key, mixed>
    *   The settings; [] when the file is not there.
@@ -421,8 +514,7 @@ final class PackMaterializer {
    * @throws \Droost\Workflow\Pack\PackError
    *   When the file exists and is not a JSON object.
    */
-  private function assertSettingsCanBeMerged(string $root): array {
-    $relative = '.claude/settings.json';
+  private function assertSettingsCanBeMerged(string $root, string $relative = '.claude/settings.json'): array {
     $path = $root . '/' . $relative;
     if (!is_file($path)) {
       return [];
@@ -475,18 +567,33 @@ final class PackMaterializer {
    * agent's cwd and a relative path stops resolving after one `cd`; absolute
    * when it sits outside it.
    *
+   * Codex names no project directory to a hook: it runs the command through
+   * a shell from the directory the session is in, and its own documentation
+   * says to resolve a project's hook from the git root. So for Codex the
+   * anchor is `$(git rev-parse --show-toplevel)`, when the project is the
+   * top of a repository, and the absolute path when it is not: a path that
+   * resolves on this machine is worth more than one that resolves on none.
+   *
    * @param string $root
    *   The project root.
+   * @param string $harness
+   *   The harness whose hook names it.
    *
    * @return string
    *   The path, for inside double quotes.
    */
-  private function guardEntry(string $root): string {
+  private function guardEntry(string $root, string $harness = 'claude'): string {
     $entry = $this->packageRoot . '/' . PackManifest::GUARD_ENTRY;
     $package = realpath($this->packageRoot);
     $project = realpath($root);
     if ($package !== FALSE && $project !== FALSE && str_starts_with($package . '/', $project . '/') && $package !== $project) {
-      return '$CLAUDE_PROJECT_DIR/' . trim(substr($package, strlen($project)), '/') . '/' . PackManifest::GUARD_ENTRY;
+      $inside = trim(substr($package, strlen($project)), '/') . '/' . PackManifest::GUARD_ENTRY;
+      if ($harness !== 'codex') {
+        return '$CLAUDE_PROJECT_DIR/' . $inside;
+      }
+      if (file_exists($project . '/.git')) {
+        return '$(git rev-parse --show-toplevel)/' . $inside;
+      }
     }
     $real = realpath($entry);
 

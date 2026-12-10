@@ -114,6 +114,8 @@ final class DeclarationAudit {
     // held to. The two rules are load-bearing together: loosen either and
     // an agent can rewrite its own brief mid-run with nothing saying so.
     '.claude/',
+    // Codex's hooks file, which init writes and the guard refuses an agent.
+    '.codex/hooks.json',
     'droost/droost.yml',
     // The root lever file a project keeps until `droost migrate` moves it.
     'droost.workflow.yml',

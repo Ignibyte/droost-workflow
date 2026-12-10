@@ -4,6 +4,10 @@
  * @file
  * The droost workflow enforcement guard, wired as a Claude Code hook.
  *
+ * And as a Codex hook, with `--harness=codex`: Codex's payload is translated
+ * into the shape the rules below read (`guard_payload_from_codex()`), and
+ * every rule holds it as it holds Claude Code.
+ *
  * PHASE enforcement exists only inside a run, at the level the run froze at
  * begin (hard | soft | off). Ordinary conversation is never policed for a phase
  * it is not in.
@@ -310,8 +314,11 @@ $recordCall = static function () use ($root, $stateDir): void {
   // stood in front of the guard.
   $session = $GLOBALS['workflow_guard_session'] ?? NULL;
   $transcript = $GLOBALS['workflow_guard_transcript'] ?? NULL;
-  if (is_string($session) && $session !== '' && is_string($transcript) && $transcript !== '') {
-    guard_record_host($directory, $session, $transcript);
+  $calledBy = is_string($GLOBALS['workflow_guard_harness'] ?? NULL) ? $GLOBALS['workflow_guard_harness'] : 'claude';
+  // Codex keeps no transcript for an ephemeral session and hands a null
+  // path; the session is still one this guard ran in.
+  if (is_string($session) && $session !== '' && ((is_string($transcript) && $transcript !== '') || $calledBy === 'codex')) {
+    guard_record_host($directory, $session, is_string($transcript) ? $transcript : '', $calledBy);
   }
   $run = NULL;
   // The PHASE AS THE HOOK SAW IT, from the document it is already reading.
@@ -338,6 +345,13 @@ $recordCall = static function () use ($root, $stateDir): void {
     'rule' => $GLOBALS['workflow_guard_rule'] ?? NULL,
     'at' => date('c'),
   ];
+  // WHICH HARNESS CALLED, when it was not Claude Code. A hook wired in a file
+  // is a claim; Codex runs a project's hooks only once a person has trusted
+  // them, so status calls a Codex run enforced when a row says Codex's hook
+  // ran in it, and not before.
+  if ($calledBy !== 'claude') {
+    $row['harness'] = $calledBy;
+  }
   // A raw drush php or SQL call, for the site_tools house rule (F-366).
   $raw = $GLOBALS['workflow_guard_raw_site'] ?? NULL;
   if (is_string($raw) && $raw !== '') {
@@ -465,16 +479,47 @@ $guardInput = is_array($payload['tool_input'] ?? NULL) ? $payload['tool_input'] 
 // the shape the rules below read (Claude Code's passes through), and the call
 // is named in droost's own vocabulary for the project's walls.
 $harness = guard_harness($argv);
-$translated = guard_payload_for($harness, $payload);
+$GLOBALS['workflow_guard_harness'] = $harness;
+// Only the translator writes these, and only for the harness it translates.
+unset($payload['droost_writes'], $payload['droost_unreadable'], $payload['droost_command']);
+$translated = guard_payload_for($harness, $payload, $mode, $root);
 if ($translated !== $payload) {
   $payload = $translated;
-  $stdin = (string) json_encode($payload);
+  $encoded = json_encode($payload, JSON_INVALID_UTF8_SUBSTITUTE);
+  if ($encoded === FALSE) {
+    // The rules below read the call from `$stdin`. One that cannot be
+    // written back is one they would read as empty, and allow.
+    if (in_array($mode, ['pre-tool-use', 'operator-commands'], TRUE)) {
+      guard_refuse('payload:unreadable', 'droost workflow: the guard could not read this tool call once it was translated from '
+        . $harness . '\'s shape, so it is refused: a call nobody read has not been allowed. Write it another way, or tell the OPERATOR.');
+    }
+    $encoded = '{}';
+  }
+  $stdin = $encoded;
   $guardInput = is_array($payload['tool_input'] ?? NULL) ? $payload['tool_input'] : [];
+  // The diary names the call in droost's words: a Codex patch is the Write
+  // or Edit it makes, so every count that reads the diary reads it.
+  $toolName = $payload['tool_name'] ?? $toolName;
+  $GLOBALS['workflow_guard_tool'] = is_string($toolName) && $toolName !== '' ? substr($toolName, 0, 120) : NULL;
 }
 $guardEvent = guard_event($mode, $payload);
 // What the call touched, for the diary's `subject` (the run panel's Activity
-// tab shows what the agent did, not only what it says it did).
-$GLOBALS['workflow_guard_input'] = $guardInput;
+// tab shows what the agent did, not only what it says it did). A command the
+// translator gave its `cd` is shown as the agent typed it.
+$GLOBALS['workflow_guard_input'] = is_string($payload['droost_command'] ?? NULL)
+  ? ['command' => $payload['droost_command']] + $guardInput
+  : $guardInput;
+// A PATCH NOBODY COULD READ IS NOT ONE THE WALL LETS THROUGH (as F-477 is
+// for a payload). Refused where a write is judged; a note after the call has
+// nothing to refuse.
+if ($mode === 'pre-tool-use' && is_string($payload['droost_unreadable'] ?? NULL)) {
+  guard_refuse('payload:unreadable', sprintf(
+    'droost workflow: this is %s, so it is refused: an edit nobody read has not been allowed. '
+    . 'Send the patch as Codex writes it (`*** Begin Patch`, then `*** Add File:`, `*** Update File:` or `*** Delete File:` and a path). '
+    . 'If every patch is refused like this, tell the OPERATOR.',
+    $payload['droost_unreadable'],
+  ));
+}
 
 // RECORD MODE ENDS HERE, and ending here is the whole design (F-37).
 //
@@ -768,6 +813,14 @@ if (str_contains($stdin, "\0") || $carriesNul($payload)) {
     . 'carries one, and it is the classic way to make a guard read one name '
     . 'while the system acts on another — so this is refused without being '
     . 'interpreted. If you meant an ordinary path, write it without the byte.');
+}
+
+// A CODEX PATCH THAT WRITES SEVERAL FILES is judged file by file: the write
+// rules below read one path, and a patch is applied whole.
+$patchWrites = is_array($payload['droost_writes'] ?? NULL) ? array_values($payload['droost_writes']) : [];
+if ($harness === 'codex' && $mode === 'pre-tool-use' && count($patchWrites) > 1) {
+  guard_codex_patch_judge($patchWrites, $payload);
+  exit(0);
 }
 
 if ($mode === 'operator-commands') {
@@ -1933,6 +1986,18 @@ function operator_commands_guard(string $stdin, string $root, string $stateDir):
         $plugin,
       ));
     }
+    $unhooked = operator_commands_codex_unhooked($verbHead, $tokens);
+    if ($unhooked !== NULL) {
+      guard_refuse('codex-unhooked', sprintf(
+        '%s, and that is the OPERATOR\'s act. This guard reaches Codex through '
+        . 'its hooks, and Codex runs a project\'s hooks only when a person has '
+        . 'trusted them: a Codex started without them is an agent nothing '
+        . 'holds. Say what you need a second Codex for, and ask the operator '
+        . 'to start it in THEIR terminal. A `codex` command that leaves its '
+        . 'hooks alone is not refused.',
+        $unhooked,
+      ));
+    }
     $which = NULL;
     // BOTH SPELLINGS, for all three. These matched the drush verb only,
     // and the standalone binary grew the same three commands on 2026-09-15 —
@@ -2079,21 +2144,75 @@ function operator_commands_plugin_loading(array $head, array $tokens): ?string {
 }
 
 /**
- * Records which Claude Code ran a session, once per session (E5).
+ * How a command starts a Codex this guard's hooks do not reach, or NULL.
  *
- * Read from the session's transcript, whose every line carries the version,
- * and written to `host.json` in the state directory with the sessions seen
- * before it. Silenced throughout, as the diary is: a host record that could
- * fail a tool call would be worth less than none.
+ * Turning the hooks feature off for a session (`--disable hooks`, `-c
+ * features.hooks=false`, and the feature's older name), leaving the user's
+ * configuration out (`--ignore-user-config`: the trust a person gave this
+ * project and its hooks is kept there, and without it Codex skips them), and
+ * naming another Codex home, which has trusted nothing.
+ *
+ * @param list<string> $head
+ *   The invocation's unwrapped tokens.
+ * @param list<string> $tokens
+ *   The invocation's tokens as written, environment assignments included.
+ *
+ * @return string|null
+ *   What it does, as the start of a sentence, or NULL.
+ */
+function operator_commands_codex_unhooked(array $head, array $tokens): ?string {
+  $home = 'Setting CODEX_HOME starts Codex from a home where nobody has trusted this project\'s hooks';
+  foreach ($tokens as $token) {
+    if (preg_match('/^(?:export\s+)?CODEX_HOME=/', ltrim($token, "\x01")) === 1) {
+      return $home;
+    }
+  }
+  $words = array_map(static fn (string $t): string => strtolower(ltrim($t, "\x01")), $head);
+  if (($words[0] ?? '') === 'export' && preg_match('/^codex_home=/', $words[1] ?? '') === 1) {
+    return $home;
+  }
+  if (basename($words[0] ?? '') !== 'codex') {
+    return NULL;
+  }
+  foreach ($words as $i => $word) {
+    $next = $words[$i + 1] ?? '';
+    if ($word === '--ignore-user-config') {
+      return '`codex --ignore-user-config` starts Codex without the configuration that says this project\'s hooks are trusted';
+    }
+    if (preg_match('/^--disable(?:=(.*))?$/', $word, $m) === 1
+      && in_array(trim($m[1] ?? $next, '\'"'), ['hooks', 'codex_hooks'], TRUE)) {
+      return '`codex --disable hooks` starts Codex with its hooks off';
+    }
+    $setting = in_array($word, ['-c', '--config'], TRUE)
+      ? $next
+      : (preg_match('/^(?:--config=|-c=?)(.+)$/', $word, $m) === 1 ? $m[1] : '');
+    if (preg_match('/^[\'"]?features\.(?:codex_)?hooks\s*=\s*[\'"]?false/', $setting) === 1) {
+      return '`codex -c features.hooks=false` starts Codex with its hooks off';
+    }
+  }
+
+  return NULL;
+}
+
+/**
+ * Records which host ran a session, once per session (E5).
+ *
+ * Read from the session's transcript, and written to `host.json` in the
+ * state directory with the sessions seen before it. Claude Code's transcript
+ * carries the version on every line; Codex's says it once, in the first
+ * line's `payload.cli_version`. Silenced throughout, as the diary is: a host
+ * record that could fail a tool call would be worth less than none.
  *
  * @param string $directory
  *   The state directory, which exists.
  * @param string $session
  *   The session id the hook was handed.
  * @param string $transcript
- *   The transcript path the hook was handed.
+ *   The transcript path the hook was handed, '' when the host keeps none.
+ * @param string $harness
+ *   The harness whose hook this is.
  */
-function guard_record_host(string $directory, string $session, string $transcript): void {
+function guard_record_host(string $directory, string $session, string $transcript, string $harness = 'claude'): void {
   $file = $directory . '/host.json';
   $known = json_decode((string) @file_get_contents($file), TRUE);
   $known = is_array($known) ? $known : [];
@@ -2101,16 +2220,38 @@ function guard_record_host(string $directory, string $session, string $transcrip
     return;
   }
   $version = NULL;
-  $handle = @fopen($transcript, 'r');
+  $handle = $transcript === '' ? FALSE : @fopen($transcript, 'r');
   if ($handle !== FALSE) {
     for ($i = 0; $i < 200 && ($line = fgets($handle)) !== FALSE; $i++) {
       $row = json_decode($line, TRUE);
-      if (is_array($row) && is_string($row['version'] ?? NULL) && $row['version'] !== '') {
-        $version = $row['version'];
+      $found = is_array($row)
+        ? ($row['version'] ?? (is_array($row['payload'] ?? NULL) ? ($row['payload']['cli_version'] ?? NULL) : NULL))
+        : NULL;
+      if (is_string($found) && $found !== '') {
+        $version = $found;
         break;
       }
     }
     fclose($handle);
+  }
+  $sessions = is_array($known['sessions'] ?? NULL) ? $known['sessions'] : [];
+  if ($harness === 'codex') {
+    $entry = [
+      'session_id' => $session,
+      'host' => 'codex',
+      'codex' => $version,
+      'recorded_at' => date('c'),
+    ];
+    $sessions[] = $entry;
+    $record = $entry + [
+      'source' => $transcript === '' ? 'the session the hook was handed' : 'the transcript the hook was handed',
+      'sessions' => array_slice($sessions, -20),
+    ];
+    $json = json_encode($record, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES);
+    if ($json !== FALSE) {
+      @file_put_contents($file, $json . "\n", LOCK_EX);
+    }
+    return;
   }
   // WHETHER DROOST'S MOD RECORDED THIS SESSION (F-223). droost-guard writes
   // `host-mods.json` at session start with a time and no session, and a
@@ -2126,7 +2267,6 @@ function guard_record_host(string $directory, string $session, string $transcrip
     'recorded_at' => date('c'),
     'mods_recorded' => $modsAt !== FALSE && ($previousAt === FALSE || $modsAt > $previousAt),
   ];
-  $sessions = is_array($known['sessions'] ?? NULL) ? $known['sessions'] : [];
   $sessions[] = $entry;
   $record = $entry + [
     'host' => 'claude-code',
@@ -5876,6 +6016,19 @@ function enforcement_refusal_for(string $relative, string $root, string $stateDi
       . 'rather than overwrites and leaves everything else in the file alone.';
   }
 
+  // CODEX'S WIRING, AS CLAUDE CODE'S. `.codex/hooks.json` is where `droost
+  // init` wires this guard into Codex, and a `config.toml` beside it can
+  // declare hooks of its own or turn the feature off (`[features] hooks =
+  // false`). The same two files in the user's Codex home hold what a person
+  // trusted, and Codex skips a project hook nobody trusted.
+  if (preg_match('#(^|/)\.codex/(hooks\.json|config\.toml)$#', $relative) === 1) {
+    return 'That file wires the enforcement into Codex, or can switch Codex\'s '
+      . 'hooks off. Removing an entry from it disarms the wall exactly as '
+      . 'surely as deleting the guard, and quietly. The OPERATOR rewires it '
+      . 'with `droost init`, which merges rather than overwrites, and changes '
+      . 'Codex\'s own configuration themselves.';
+  }
+
   // The bypass grant. It is two strings in a JSON file and it stands the
   // `require_run` wall down completely — and until now it was in NEITHER
   // protected list, so an agent could write its own and the guard would read it
@@ -7256,6 +7409,7 @@ function enforcement_protected_dirs(string $stateDir): array {
     'droost/baseline',
     '.claude/hooks',
     '.claude',
+    '.codex',
     'droost',
     'tools/droost',
     trim($stateDir, '/'),
@@ -7414,6 +7568,7 @@ function enforcement_protected_files(string $root, string $stateDir): array {
   $walked = [
     ...$wholeTrees,
     '.claude',
+    '.codex',
     'vendor/bin',
     'node_modules/.bin',
     'droost/gates',
@@ -7833,6 +7988,7 @@ function wildcard_directory_refusal(string $directory, string $root, string $sta
   // single-file check already applies, said once more for the glob.
   $files = [
     '.claude' => 'the hook and the settings that wire this enforcement in',
+    '.codex' => 'the hooks file that wires this enforcement into Codex',
     'vendor/bin' => 'the gate executables whose exit codes are the verdicts',
     'node_modules/.bin' => 'the gate executables whose exit codes are the verdicts',
   ];
@@ -8689,8 +8845,9 @@ function guard_ledger_digest(string $text): ?string {
  *
  * The rules are written once against droost's own events; the shim each
  * harness's hook configuration calls names the harness, and the translator
- * below turns its payload into the shape the rules read. Claude Code is the
- * first and, today, the only harness whose hooks can refuse a tool call.
+ * below turns its payload into the shape the rules read. Claude Code was the
+ * first harness whose hooks can refuse a tool call, and Codex is the second
+ * (its hooks refuse on exit 2 with a reason, as Claude Code's do).
  *
  * @param list<string> $argv
  *   The process arguments.
@@ -8721,17 +8878,264 @@ function guard_harness(array $argv): string {
  *   The harness name.
  * @param array<array-key, mixed> $payload
  *   The payload as the harness sent it.
+ * @param string $mode
+ *   The hook mode the harness invoked.
+ * @param string $root
+ *   The project root.
  *
  * @return array<array-key, mixed>
  *   The payload droost's rules read.
  */
-function guard_payload_for(string $harness, array $payload): array {
+function guard_payload_for(string $harness, array $payload, string $mode = '', string $root = ''): array {
   return match ($harness) {
-    // Codex and the others: after everything else is fixed (owner,
-    // 2026-10-19). Until a translator exists, their payload is read as
-    // Claude Code's, and status says their enforcement is advisory.
+    'codex' => guard_payload_from_codex($payload, $mode, $root),
+    // The others have no hook that can refuse a call. Their payload is read
+    // as Claude Code's, and status says their enforcement is advisory.
     default => $payload,
   };
+}
+
+/**
+ * Codex's hook payload, in the shape droost's rules read.
+ *
+ * Codex sends what Claude Code sends (`tool_name`, `tool_input`,
+ * `stop_hook_active`, `session_id`, `transcript_path`, `agent_id`), with two
+ * differences the rules cannot read past, both checked against the schema
+ * Codex 0.154 carries and its source (2026-12-10):
+ *
+ *   * A FILE EDIT IS A PATCH. Codex has one editing tool, `apply_patch`, and
+ *     its input is `{"command": "*** Begin Patch …"}`: one string that can
+ *     add, change, move and delete several files. Read as Claude Code's, that
+ *     is a shell command nobody can parse and no file at all. Here it becomes
+ *     the files it writes (`droost_writes`), and `tool_name` / `tool_input`
+ *     name the first as a Write or an Edit, which is droost's word for both.
+ *     A patch this cannot read is marked (`droost_unreadable`) and the wall
+ *     refuses it: a call nobody read has not been allowed.
+ *
+ *   * A COMMAND RUNS WHERE THE CALL SAYS. Codex's shell tool takes a
+ *     `workdir`, its models are told to set one and not to `cd`, and the
+ *     payload's `cwd` is that directory. The shell rules follow a `cd` from
+ *     the project root, so `rm run.json` with the state directory as its
+ *     workdir was read at the root, where no run.json is. Before the wall,
+ *     the command is given the `cd` it ran under, and the rules follow it as
+ *     they follow any other.
+ *
+ * A payload already in droost's shape passes through unchanged, which is
+ * what the guard hands itself for each file of a patch.
+ *
+ * @param array<array-key, mixed> $payload
+ *   The payload as Codex sent it.
+ * @param string $mode
+ *   The hook mode.
+ * @param string $root
+ *   The project root.
+ *
+ * @return array<array-key, mixed>
+ *   The payload droost's rules read.
+ */
+function guard_payload_from_codex(array $payload, string $mode, string $root): array {
+  $tool = is_string($payload['tool_name'] ?? NULL) ? $payload['tool_name'] : '';
+  $input = $payload['tool_input'] ?? NULL;
+  $cwd = is_string($payload['cwd'] ?? NULL) && str_starts_with($payload['cwd'], '/') ? rtrim($payload['cwd'], '/') : '';
+  if ($cwd === '') {
+    $here = getcwd();
+    $cwd = $here === FALSE ? rtrim($root, '/') : rtrim($here, '/');
+  }
+  // SPELLED UNDER THE ROOT AS THE GUARD KNOWS IT. The root is found from
+  // where the hook runs, and Codex may name the same directory through a
+  // link (`/var` and `/private/var` are one on a Mac): a path built on the
+  // other spelling read as a file outside the project.
+  $cwdReal = realpath($cwd);
+  $rootReal = realpath($root);
+  if ($cwdReal !== FALSE && $rootReal !== FALSE && ($cwdReal === $rootReal || str_starts_with($cwdReal . '/', $rootReal . '/'))) {
+    $cwd = rtrim($root, '/') . substr($cwdReal, strlen($rootReal));
+  }
+  $patch = guard_codex_patch_text($tool, $input);
+  if ($patch !== NULL) {
+    $writes = guard_codex_patch_writes($patch, $cwd);
+    if ($writes === []) {
+      $payload['droost_unreadable'] = 'an apply_patch call that names no file this guard could read';
+      $payload['tool_input'] = [];
+      return $payload;
+    }
+    $payload['droost_writes'] = $writes;
+    $payload['tool_name'] = $writes[0]['tool'];
+    $payload['tool_input'] = ['file_path' => $writes[0]['file_path']];
+    return $payload;
+  }
+  if ($tool === 'apply_patch') {
+    $payload['droost_unreadable'] = 'an apply_patch call with no patch in it';
+    $payload['tool_input'] = [];
+    return $payload;
+  }
+  if ($mode === 'operator-commands' && is_array($input) && is_string($input['command'] ?? NULL) && $input['command'] !== '') {
+    $real = realpath($cwd);
+    if ($real !== FALSE && $rootReal !== FALSE && $real !== $rootReal) {
+      $payload['droost_command'] = $input['command'];
+      $payload['tool_input']['command'] = "cd '" . str_replace("'", "'\\''", $real) . "' && " . $input['command'];
+    }
+  }
+
+  return $payload;
+}
+
+/**
+ * The patch an apply_patch call carries, or NULL when the call is not one.
+ *
+ * Codex's own tool sends it as `tool_input.command`. Found by its opening
+ * line wherever it sits in the input, because the shape is Codex's to change
+ * and a patch read as "no file" is an edit nobody judged.
+ *
+ * @param string $tool
+ *   The tool's name.
+ * @param mixed $input
+ *   The tool's input.
+ *
+ * @return string|null
+ *   The patch text.
+ */
+function guard_codex_patch_text(string $tool, mixed $input): ?string {
+  if ($tool !== 'apply_patch') {
+    return NULL;
+  }
+  if (is_string($input)) {
+    return str_contains($input, '*** Begin Patch') ? $input : NULL;
+  }
+  if (!is_array($input)) {
+    return NULL;
+  }
+  foreach (['command', 'patch', 'input'] as $key) {
+    if (is_string($input[$key] ?? NULL) && str_contains($input[$key], '*** Begin Patch')) {
+      return $input[$key];
+    }
+  }
+  foreach ($input as $value) {
+    if (is_string($value) && str_contains($value, '*** Begin Patch')) {
+      return $value;
+    }
+    // The argv form: ["apply_patch", "*** Begin Patch\n…"].
+    foreach (is_array($value) ? $value : [] as $item) {
+      if (is_string($item) && str_contains($item, '*** Begin Patch')) {
+        return $item;
+      }
+    }
+  }
+
+  return NULL;
+}
+
+/**
+ * Every file a Codex patch writes, as droost's own write events.
+ *
+ * The envelope's file headers, as Codex's parser reads them: `*** Add File:`,
+ * `*** Update File:`, `*** Delete File:`, and `*** Move to:` under an update,
+ * whose destination is written as surely as its source is removed. A path is
+ * relative to the directory the call runs in, or absolute. A body line
+ * starts with `+`, `-`, a space or `@@`, so no line of a file's content can
+ * be read as a header.
+ *
+ * @param string $patch
+ *   The patch text.
+ * @param string $cwd
+ *   The directory the call runs in.
+ *
+ * @return list<array{tool: string, file_path: string}>
+ *   One write per file, in the patch's order, without duplicates.
+ */
+function guard_codex_patch_writes(string $patch, string $cwd): array {
+  $writes = [];
+  $seen = [];
+  foreach (preg_split('/\r\n|\n|\r/', $patch) ?: [] as $line) {
+    if (preg_match('/^\*\*\* (Add File|Update File|Delete File|Move to): (.+)$/', rtrim($line), $m) !== 1) {
+      continue;
+    }
+    $path = trim($m[2]);
+    if ($path === '') {
+      continue;
+    }
+    $absolute = str_starts_with($path, '/') ? $path : rtrim($cwd, '/') . '/' . $path;
+    if (isset($seen[$absolute])) {
+      continue;
+    }
+    $seen[$absolute] = TRUE;
+    $writes[] = ['tool' => $m[1] === 'Add File' ? 'Write' : 'Edit', 'file_path' => $absolute];
+  }
+
+  return $writes;
+}
+
+/**
+ * Judges each file of a Codex patch as the edit it is, and refuses on any.
+ *
+ * The write rules read one `file_path`, and a patch names several. Each file
+ * is handed to this guard as its own call, in droost's shape, so every rule
+ * that holds an Edit holds it: the require_run wall, the plan wall, the
+ * protected paths, the project's own walls. Each leaves its own row in the
+ * diary; the patch's own row is not written, so a call is counted once per
+ * file it touched. One refusal refuses the patch, with that file's reason. A
+ * file the guard could not judge refuses it too.
+ *
+ * @param list<array{tool: string, file_path: string}> $writes
+ *   The patch's files.
+ * @param array<array-key, mixed> $payload
+ *   The translated payload, for the session it belongs to.
+ */
+function guard_codex_patch_judge(array $writes, array $payload): void {
+  $GLOBALS['workflow_guard_quiet'] = TRUE;
+  $said = '';
+  foreach ($writes as $write) {
+    $call = [
+      'tool_name' => $write['tool'],
+      'tool_input' => ['file_path' => $write['file_path']],
+    ];
+    foreach (['session_id', 'transcript_path', 'cwd', 'hook_event_name', 'agent_id', 'agent_type', 'permission_mode'] as $key) {
+      if (isset($payload[$key])) {
+        $call[$key] = $payload[$key];
+      }
+    }
+    $pipes = [];
+    $process = @proc_open(
+      [PHP_BINARY, __FILE__, 'pre-tool-use', '--harness=codex'],
+      [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']],
+      $pipes,
+    );
+    if (!is_resource($process)) {
+      guard_refuse('patch:unjudged', sprintf(
+        'droost workflow: the guard could not judge %s, one of the files this patch writes, so the patch is refused: '
+        . 'a file nobody judged has not been allowed. Retry it; if it keeps failing, tell the OPERATOR.',
+        $write['file_path'],
+      ));
+    }
+    fwrite($pipes[0], (string) json_encode($call, JSON_INVALID_UTF8_SUBSTITUTE));
+    fclose($pipes[0]);
+    // A refusal is a paragraph and a note is a sentence: neither fills a
+    // pipe, so the two are read one after the other.
+    $stdout = (string) stream_get_contents($pipes[1]);
+    $stderr = (string) stream_get_contents($pipes[2]);
+    fclose($pipes[1]);
+    fclose($pipes[2]);
+    $exit = proc_close($process);
+    if ($exit === 2) {
+      $GLOBALS['workflow_guard_quiet'] = TRUE;
+      guard_refuse('patch:file', count($writes) > 1
+        ? sprintf('%s (This patch writes %d files; that is the one refused, and a patch is applied whole or not at all.)', trim($stderr), count($writes))
+        : trim($stderr));
+    }
+    if ($exit !== 0) {
+      guard_refuse('patch:unjudged', sprintf(
+        'droost workflow: the guard could not judge %s, one of the files this patch writes (exit %d), so the patch is refused: '
+        . 'a file nobody judged has not been allowed. Retry it; if it keeps failing, tell the OPERATOR.',
+        $write['file_path'],
+        $exit,
+      ));
+    }
+    if ($said === '' && trim($stdout) !== '') {
+      $said = trim($stdout);
+    }
+  }
+  if ($said !== '') {
+    echo $said, "\n";
+  }
 }
 
 /**
@@ -9135,6 +9539,17 @@ function guard_approval_open(string $root, string $stateDir, string $command, bo
  *   The sentences.
  */
 function guard_approval_how(string $command, ?string $name = NULL): string {
+  // CODEX HAS NO DIALOG THIS GUARD CAN RECORD. The yes that AskUserQuestion
+  // carries on Claude Code is one the guard reads from the dialog's own
+  // result; told to use a tool it does not have, a Codex agent could only
+  // ask in prose and then find the command refused again.
+  if (($GLOBALS['workflow_guard_harness'] ?? 'claude') === 'codex') {
+    return sprintf(
+      'Say what the command does and why, and ask the operator to run `%s …` in a terminal of THEIR own: on Codex '
+      . 'that is how their yes is given, since there is no dialog here whose answer droost can record.',
+      $name ?? $command,
+    );
+  }
   return sprintf(
     'Ask the human in this session: AskUserQuestion with the question, word for word, "%s%s" and the options "Approve" / "Don\'t run it", '
     . 'with a line on what it does and why; then run the command again. droost takes THEIR answer, as the guard recorded '

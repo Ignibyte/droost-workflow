@@ -90,6 +90,9 @@ On Codex, enforcement is the run-level machinery (gates, run state, the
 engine refusing to advance past failures) plus AGENTS.md discipline. The
 yml lever still applies to what the engine itself enforces on both surfaces.
 
+*Since 1.4.0 this is no longer so.* Codex gained hooks that refuse a tool
+call, and the guard holds it through them: see [the guard](guard.md#codex).
+
 ## Custom gates
 
 The gate vocabulary opens without droost/workflow having to know any tool:
