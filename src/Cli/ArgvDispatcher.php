@@ -298,6 +298,7 @@ final class ArgvDispatcher {
         'events' => $this->events($projectRoot, $argv),
         'rules' => $this->rules($projectRoot, $argv),
         'specs' => $this->specs($projectRoot),
+        'audit' => $this->audit($projectRoot, $argv),
         'gate' => $this->gate($projectRoot, $argv),
         'relay' => $this->relay($projectRoot),
         'panel' => $this->panel($projectRoot, $argv),
@@ -1418,6 +1419,84 @@ final class ArgvDispatcher {
     return ($recorded['result']['status'] ?? NULL) === GateStatus::Passed->value
       ? self::EXIT_OK
       : self::EXIT_RUN_FAILED;
+  }
+
+  /**
+   * Says which changed files of custom code no completed run accounts for.
+   *
+   * `audit --since=<commit> [--json]`. Exit 0 when every change belongs to a
+   * completed run, 1 when one does not.
+   *
+   * @param string $projectRoot
+   *   The repository.
+   * @param list<string> $argv
+   *   The verb's arguments.
+   *
+   * @return int
+   *   The exit code.
+   */
+  private function audit(string $projectRoot, array $argv): int {
+    $since = NULL;
+    foreach (array_slice($argv, 1) as $argument) {
+      if (str_starts_with($argument, '--since=')) {
+        $since = substr($argument, 8);
+      }
+    }
+    if ($since === NULL || $since === '') {
+      $this->fail('audit needs the commit to count changes from: audit --since=<commit>, for example '
+        . '--since=$(git merge-base origin/main HEAD) for a branch, or a release tag.');
+      return self::EXIT_USAGE;
+    }
+    try {
+      $audit = $this->facade($projectRoot)->audit($projectRoot, $since);
+    }
+    catch (\InvalidArgumentException $e) {
+      $this->fail($e->getMessage());
+      return self::EXIT_USAGE;
+    }
+    $exit = $audit['result'] === 'covered' ? self::EXIT_OK : self::EXIT_RUN_FAILED;
+    if (in_array('--json', $argv, TRUE)) {
+      $this->say($this->encode($audit));
+      return $exit;
+    }
+    $this->say(sprintf(
+      'Since %s (%s): %d file(s) of custom code changed. %d belong to a completed run, %d to a run still open, %d to no completed run.',
+      $audit['since']['ref'],
+      substr($audit['since']['commit'], 0, 10),
+      $audit['files'],
+      count($audit['covered']),
+      count($audit['in_progress']),
+      count($audit['uncovered']),
+    ));
+    if ($audit['uncovered'] !== []) {
+      $this->say('');
+      $this->say('No completed run accounts for:');
+      foreach ($audit['uncovered'] as $row) {
+        $named = array_map(static fn (array $run): string => $run['run'] . ' (' . $run['state'] . ')', $row['named_by']);
+        $this->say(sprintf(
+          '  %s  [%s]%s',
+          $row['file'],
+          $row['change'],
+          $named === [] ? '  no run names this file' : '  named by ' . implode(', ', $named) . ', none open and completed for this change',
+        ));
+      }
+    }
+    if ($audit['in_progress'] !== []) {
+      $this->say('');
+      $this->say('In a run that has not completed:');
+      foreach ($audit['in_progress'] as $row) {
+        $this->say(sprintf('  %s  %s (%s)', $row['file'], $row['run'], $row['by']));
+      }
+    }
+    if ($audit['covered'] !== []) {
+      $this->say('');
+      $this->say('In a completed run:');
+      foreach ($audit['covered'] as $row) {
+        $this->say(sprintf('  %s  %s (%s)', $row['file'], $row['run'], $row['by']));
+      }
+    }
+
+    return $exit;
   }
 
   /**
@@ -2626,6 +2705,13 @@ final class ArgvDispatcher {
                        --skip=playwright leaves it out. Refused while this
                        project's run is at test. Exit 0 when no gate blocks,
                        1 when one does
+      audit --since=<commit> [--json]
+                       after the fact: every file of custom code changed since
+                       the commit, and whether each change was made while a
+                       run that names the file (declared it, or wrote it
+                       through the guard) was open, and that run completed.
+                       Reads git and the records; writes nothing. Exit 0 when
+                       every change is a completed run's, 1 when one is not
       reset [--force]  clear a finished run (archives its record to
                        the state dir's history/); --force abandons a live one
       rules [--json]   the site's rules: each house rule (rules.house) with its

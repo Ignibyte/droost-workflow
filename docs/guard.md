@@ -208,6 +208,46 @@ today:
 - **The operator can switch hooks off**, for a session or for good. That is
   theirs to do, and a run made that way reads advisory.
 
+## After the fact: `workflow:audit`
+
+The guard refuses an unheld edit while it is being made, on a host whose
+hooks are running. `droost workflow:audit --since=<commit>` asks the same
+question afterwards, of the repository and the records, whatever host did
+the work:
+
+```
+droost workflow:audit --since=$(git merge-base origin/main HEAD)
+```
+
+It lists every file of custom code changed since the commit (committed or
+still in the working tree) and says, for each, whether the change belongs to
+a completed run.
+
+- **A run names a file** when it declared it (`declare-changes --files`; a
+  declared directory covers what is under it) or when the guard's diary
+  shows the run writing it.
+- **A run completed** when its record says so. A run that failed, or was
+  archived mid-phase by `reset --force`, covers nothing, and a file only
+  such a run names is listed with that run.
+- **A change is a run's** when the run began before the change and ended
+  after the file's change before it: the run was open somewhere between the
+  two. A change is a commit (at its author's time, which a rebase keeps) or
+  the working tree's version (now). So a file a run finished last month and
+  somebody edited by hand last week is listed, and work committed twice
+  during one run is not.
+
+A file whose last change is a run's that is still open is listed apart, as
+in progress. The command exits 0 when every change is a completed run's and
+1 when one is not, so a pipeline can hold a merge on it; `--json` prints the
+same as data. It reads git, the run records, the event log, the guard's
+diary and the evidence store, and writes none of them.
+
+**What it cannot see.** The records hold which files a run named and when
+the run was open, not the bytes it left. An edit made by hand after a run
+ended, and committed in the same commit as that run's work, is one change
+and reads as the run's. And `--since` has to be a commit the branch
+descends from: for a branch, where it left the main line.
+
 **Session transcripts are protected (F-401).** A Claude Code session
 transcript (`~/.claude/projects/**/*.jsonl`, or under `$CLAUDE_CONFIG_DIR`)
 may be read by a project's gate for a result Claude Code recorded, such as a

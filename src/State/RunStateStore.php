@@ -228,6 +228,33 @@ final class RunStateStore {
   }
 
   /**
+   * Every run archived in history/, completed or not, oldest first.
+   *
+   * By when each began; a record that cannot be read is skipped, as
+   * lastArchived() skips it.
+   *
+   * @return list<\Droost\Workflow\State\RunState>
+   *   The runs.
+   */
+  public function archived(): array {
+    $runs = [];
+    foreach (glob($this->directory() . '/history/*.json') ?: [] as $record) {
+      try {
+        $state = $this->loadFile($record, $this->stateDir . '/history/' . basename($record));
+      }
+      catch (StateError) {
+        continue;
+      }
+      if ($state !== NULL) {
+        $runs[] = $state;
+      }
+    }
+    usort($runs, static fn (RunState $a, RunState $b): int => strcmp($a->startedAt, $b->startedAt) ?: strcmp($a->runId, $b->runId));
+
+    return $runs;
+  }
+
+  /**
    * Reads one run record.
    *
    * @param string $path
