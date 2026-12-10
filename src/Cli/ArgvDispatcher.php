@@ -27,6 +27,7 @@ use Droost\Workflow\Knowledge\SiteCalls;
 use Droost\Workflow\Mode\Outcome;
 use Droost\Workflow\Mode\RunStateOnlySink;
 use Droost\Workflow\Pack\PackError;
+use Droost\Workflow\Pack\PackManifest;
 use Droost\Workflow\Panel\ActivityLog;
 use Droost\Workflow\Panel\PanelTabRunner;
 use Droost\Workflow\Panel\RunPanel;
@@ -527,6 +528,17 @@ final class ArgvDispatcher {
     }
     $report = $this->facade($projectRoot)->init($projectRoot, $takeUpstream);
     $this->say($report->summary());
+    // THE ONE STEP INIT CANNOT TAKE. Codex skips a project's hook until a
+    // person has reviewed it, and says nothing to the agent it is not
+    // holding; said here each time the file changes, which is each time the
+    // review is owed again.
+    if (in_array(PackManifest::CODEX_HOOKS, $report->written, TRUE)) {
+      $this->say(sprintf(
+        'Codex: the guard is wired in %s. Codex runs it once you have trusted this project and reviewed the hooks: '
+        . 'open Codex here and run /hooks. Until then a Codex run reports enforcement: advisory.',
+        PackManifest::CODEX_HOOKS,
+      ));
+    }
     // And SAY WHAT IT JUST SET YOU TO. `init` printed "wrote 21 file(s)" and
     // nothing else, while the lever file it writes moves a repo from the
     // built-in defaults (preset max, enforcement hard, every gate on) to
@@ -1476,8 +1488,19 @@ final class ArgvDispatcher {
       ));
       return self::EXIT_USAGE;
     }
-    $this->facade($projectRoot)->declareTasks($projectRoot, $word);
+    $facade = $this->facade($projectRoot);
+    $facade->declareTasks($projectRoot, $word);
     $this->say('tasks: ' . $word);
+    // WHAT THAT HOST IS HELD BY, said where it is declared. Codex is walled
+    // by the guard only once a person has trusted its hooks, and a run that
+    // believed otherwise would report a discipline nothing was keeping.
+    if ($word === 'codex') {
+      $run = $facade->status($projectRoot)['run'] ?? NULL;
+      $enforcement = is_array($run) ? ($run['enforcement'] ?? NULL) : NULL;
+      if (is_array($enforcement) && is_string($enforcement['effective'] ?? NULL) && is_string($enforcement['reason'] ?? NULL)) {
+        $this->say('enforcement: ' . $enforcement['effective'] . ' (' . $enforcement['reason'] . ')');
+      }
+    }
     return self::EXIT_OK;
   }
 
@@ -2479,9 +2502,11 @@ final class ArgvDispatcher {
     droost-workflow — the phased, gated pipeline, standalone.
 
       init             install the pack (AGENTS.md on every host, plus
-                       .claude/ for Claude Code) and a default lever file
+                       .claude/ for Claude Code and the guard's hooks in
+                       .codex/hooks.json for Codex) and a default lever file
       uninstall        take it back out: the pack's files, its guard hooks
-                       in settings.json and its AGENTS.md block. KEEPS
+                       in settings.json and .codex/hooks.json, and its
+                       AGENTS.md block. KEEPS
                        droost/droost.yml and the state directory — your
                        intent, and this project's run records — and names
                        them so you can remove them deliberately
@@ -2566,10 +2591,14 @@ final class ArgvDispatcher {
                        native, none)
       declare-tasks    record the host task surface this session can drive,
                        one task per phase (claude-code, codex, other, none).
-                       It records, it does not enable: the enforcement hook is
-                       Claude Code's alone, so on any other host `status`
-                       reports enforcement.effective: advisory — the gates
-                       still hold the run, nothing stops an out-of-phase edit
+                       It records, it does not enable: the enforcement hooks
+                       are Claude Code's and Codex's. Codex runs them once
+                       the operator has trusted them (`/hooks` in Codex), and
+                       `status` says a Codex run is enforced when the guard
+                       has a call from Codex on record for it. On any other
+                       host, and until then, it reports enforcement.effective:
+                       advisory — the gates still hold the run, nothing stops
+                       an out-of-phase edit
       evidence         render the run's evaluation FROM the record, rather
                        than writing one about it: --run=<id> for an archived
                        run, --write[=<path>] to save it (default

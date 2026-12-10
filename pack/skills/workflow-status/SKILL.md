@@ -34,7 +34,10 @@ seeker record (armed, and the latest parsed inspection), the declared
 browser tier, the base commit and baseline hash the run froze, and the
 `enforcement` block — what the run requested and what it amounts to on the
 declared host: `advisory` where the host runs no pre-tool hooks, because the
-write wall and the phase guard are hooks and cannot fire there.
+write wall and the phase guard are hooks and cannot fire there. On Codex it
+is `advisory` until the guard has a call from Codex's hooks on record for the
+run; the `reason` says what is missing, and when it is the operator's review
+of the hooks (`/hooks` in Codex), tell them.
 This survives sessions: the run is a file, readable from a plain checkout
 with no site, and a fresh session recovers a run's position by running
 `status`, never from memory.

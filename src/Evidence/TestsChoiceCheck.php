@@ -124,7 +124,7 @@ final class TestsChoiceCheck implements CheckAdjudicatorInterface {
           CheckState::Blocked,
           Fault::Environment,
           'The guard recorded no MCP call in this run, so it cannot tell a run that never looked from one it cannot see.',
-          'Check that `.claude/settings.json` sends MCP calls to droost\'s guard (`droost init` writes it); the OPERATOR may lift this for a run that looked.',
+          'Check that the host\'s hooks send MCP calls to droost\'s guard (`.claude/settings.json`, or `.codex/hooks.json` for Codex, whose hooks run once the operator has reviewed them; `droost init` writes both); the OPERATOR may lift this for a run that looked.',
         ),
         default => $this->record(
           self::BROWSER,

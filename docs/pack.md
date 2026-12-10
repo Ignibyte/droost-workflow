@@ -30,6 +30,7 @@ after), and a shared partial on using droost. It writes:
 .claude/partials/droost-usage.md
 .claude/templates/evaluation.md
 .claude/settings.json        # the guard's hook entries, merged in
+.codex/hooks.json            # the same guard for Codex, merged in
 AGENTS.md                    # droost's blocks, created when absent
 CLAUDE.md                    # Claude Code's pointer to AGENTS.md
 droost/droost.yml            # only if you don't already have one
@@ -58,8 +59,10 @@ nobody should trust.
 directories and nothing else; a directory without the marker belongs to you
 and is refused rather than overwritten. Your `droost/droost.yml` is never
 refreshed at all — it is version-controlled intent you wrote. `.claude/settings.json`
-is merged (an existing file keeps everything else it holds; one that cannot
-be parsed is refused, not replaced), and the state directory's ignore lines
+and `.codex/hooks.json` are merged (an existing file keeps everything else
+it holds; one that cannot be parsed is refused, not replaced; Codex runs its
+hooks once you have reviewed them, [see the guard](guard.md#codex)), and the
+state directory's ignore lines
 are appended to `.gitignore` if they are not already there.
 
 ## The run panel, and the droost mod

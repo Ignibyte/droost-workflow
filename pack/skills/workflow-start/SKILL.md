@@ -59,7 +59,10 @@ after the plan had already grounded could not attribute any of that work
    droost workflow:declare-tasks claude-code   # or: codex | other | none
    ```
    - `claude-code` — you hold task tools (TaskCreate / TaskUpdate).
-   - `codex` — the host's own task list.
+   - `codex` — the host's own task list. The command answers with the
+     run's `enforcement` on Codex. If it says `advisory`, tell the human
+     why, in its words, before you go on: the guard holds a Codex session
+     only once they have reviewed its hooks (`/hooks` in Codex).
    - `other` — a task list this vocabulary does not name yet. Say so rather
      than saying none.
    - `none` — no task surface this session. Not a failure, and not a reason

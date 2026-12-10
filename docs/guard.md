@@ -16,11 +16,18 @@ the nudge, for Agent/Task and for AskUserQuestion; Stop; SubagentStop), each run
 <verb>` is the same guard). Before a tool call it applies droost's rules and
 the project's walls; after an event it runs the project's hooks.
 
+For Codex, `init` writes five entries into `.codex/hooks.json`, each running
+the same guard with `--harness=codex`: PreToolUse on `apply_patch` (Codex's
+one editing tool), on `Bash` (its shell) and on `mcp__.*`; PostToolUse for
+the nudge; Stop. See [Codex](#codex) for what the guard does with Codex's
+calls and what the operator does once.
+
 It refuses, from the agent: out-of-phase edits while a run is open
 (`enforcement`), custom-code edits with no run at all (`require_run`), edits
 to the run's record, the evidence store, the baseline, the lever file and the
 project's rule files during a run, and edits to its own wiring
-(`.claude/settings.json`) and to the package (`tools/droost/`) at any time,
+(`.claude/settings.json`, and Codex's `.codex/hooks.json` and
+`.codex/config.toml`) and to the package (`tools/droost/`) at any time,
 as it refuses a new file the editor would make in the state directory (the
 spec is the one file there that is the agent's).
 And it refuses the operator's commands from the agent's shell, in every
@@ -103,19 +110,86 @@ run is reopened.
   kind and are recorded there.
 
 **Which harnesses are forced.** A harness is forced only when its hooks can
-refuse a tool call before it runs, and only Claude Code has a shim today.
+refuse a tool call before it runs. Claude Code and Codex have a shim.
 `init` writes droost's AGENTS.md block, and the pointer files of the
 harnesses it finds (`--harness=all` for every one it knows: Claude Code,
 Codex, opencode, Gemini, Qwen), so every host gets the doctrine, the
-levers, the command and the skills as readable prose — and not the
-enforcement. `declare-tasks codex|other|none` records which host is driving,
-and on a host with no shim the status document says `enforcement.effective:
-advisory` in as many words: the gates still hold the run, because the engine
-runs them, but nothing stops an out-of-phase edit. A report must not claim a
-discipline the host never had. The guard's rules are written against
-droost's own events (a file write, a shell command, a tool call, a stop, a
-subagent), with a translator per harness, so a second shim is a translator
-and its probe, not a second guard.
+levers, the command and the skills as readable prose — and, for those two,
+the enforcement. `declare-tasks codex|other|none` records which host is
+driving, and on a host with no shim the status document says
+`enforcement.effective: advisory` in as many words: the gates still hold the
+run, because the engine runs them, but nothing stops an out-of-phase edit. A
+report must not claim a discipline the host never had. The guard's rules are
+written against droost's own events (a file write, a shell command, a tool
+call, a stop, a subagent), with a translator per harness, so another shim is
+a translator and its probe, not another guard.
+
+## Codex
+
+Codex runs a project's hooks before a tool call and refuses the call when a
+hook exits 2 with a reason, which is how the guard has always answered. So
+the guard that holds Claude Code holds Codex, and the four things a Codex
+session could do unheld until 1.4.0 are refused as they are for Claude Code:
+
+| What Codex could do | What refuses it now |
+|---|---|
+| Edit custom code with no run open | the `require_run` wall, on `apply_patch` and on the shell |
+| Stop after a phase and never reach test or complete | the stop hold: the turn does not end mid-phase |
+| Edit outside the phase it is in | the plan wall, on `apply_patch` and on the shell |
+| Lower the preset, switch a gate off, waive a gate, run `bypass` | the protected paths and the operator's commands, kept from the agent's shell |
+
+**What the guard does with Codex's calls.** Two things differ from Claude
+Code's, and the translator answers both (checked against Codex 0.154's hook
+schema and source on 2026-12-10):
+
+- **An edit is a patch.** `apply_patch` sends one string that can add,
+  change, move and delete several files. The guard reads the files out of it
+  and judges each as the Write or Edit it is, so one refused file refuses the
+  patch. A patch it cannot read is refused.
+- **A command runs where the call says.** Codex's shell takes a working
+  directory, and its models set one and do not `cd`. The guard reads the
+  command from that directory, so `rm run.json` run from inside the state
+  directory is refused as `rm droost/droost-workflow/run.json` is.
+
+A `codex` command that would start a second Codex without its hooks
+(`--disable hooks`, `-c features.hooks=false`, `--ignore-user-config`, a
+different `CODEX_HOME`) is the operator's, and refused from the agent's
+shell.
+
+**What the operator does, once.** Codex loads a project's hooks only when
+the project is trusted, and runs each hook only after a person has reviewed
+it. After `droost init`, open Codex in the project and run `/hooks`; review
+them again whenever `init` changes one (it says so when it does). Nothing
+droost writes can give that review for you, and Codex says nothing to an
+agent it is not holding.
+
+**How droost knows.** Every row the guard writes from a Codex hook says
+`harness: codex`. `declare-tasks codex` answers with the run's enforcement:
+the level the run asked for when `.codex/hooks.json` wires the guard and a
+row from Codex is on record for the run, and `advisory` with what is missing
+otherwise. The first row is written by the hook on that same command, so a
+session whose hooks are live reads enforced from its first step.
+
+**An operator's yes.** Codex has no question dialog the guard can record, so
+an operator's command is approved the other way: they run it in a terminal
+of their own.
+
+**What is not held on Codex.** Codex's own documentation calls its tool
+hooks a guardrail and not a complete boundary, and these are the gaps known
+today:
+
+- **Codex fails open.** A hook that cannot start, times out or exits with
+  anything but 0 or 2 lets the call through. The guard turns its own crashes
+  into a refusal; a guard that is missing (a clone before `composer
+  install`, a worktree with no `vendor/`) refuses nothing. The run's record
+  then holds no row from Codex, and status says advisory.
+- **Tools the hooks do not see.** Codex's hosted tools (web search) raise no
+  hook, and `js_repl`, off by default, can write a file the guard never
+  reads as a patch.
+- **Subagents.** A seeker's ledger is marked `unverified` on Codex: the
+  record of which subagent returned is Claude Code's.
+- **The operator can switch hooks off**, for a session or for good. That is
+  theirs to do, and a run made that way reads advisory.
 
 **Session transcripts are protected (F-401).** A Claude Code session
 transcript (`~/.claude/projects/**/*.jsonl`, or under `$CLAUDE_CONFIG_DIR`)

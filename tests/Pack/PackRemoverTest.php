@@ -63,6 +63,32 @@ final class PackRemoverTest extends WorkflowTestCase {
   }
 
   /**
+   * Codex's hooks stop firing too, and a person's own stay.
+   */
+  public function testTheGuardHooksLeaveCodexsHooksFile(): void {
+    $root = $this->makeRoot();
+    (new PackMaterializer())->init($root);
+    $this->assertStringContainsString('droost-guard', (string) file_get_contents($root . '/' . PackManifest::CODEX_HOOKS));
+
+    $report = (new PackRemover())->uninstall($root);
+    $this->assertContains(PackManifest::CODEX_HOOKS, $report->removed);
+    $this->assertFileDoesNotExist($root . '/' . PackManifest::CODEX_HOOKS, 'a file that held only our hooks is removed');
+    $this->assertDirectoryDoesNotExist($root . '/.codex', 'and the directory made for it');
+
+    $kept = $this->makeRoot();
+    mkdir($kept . '/.codex');
+    file_put_contents($kept . '/.codex/config.toml', "model = \"x\"\n");
+    file_put_contents($kept . '/.codex/hooks.json', (string) json_encode([
+      'hooks' => ['Stop' => [['hooks' => [['type' => 'command', 'command' => 'my-own-stop']]]]],
+    ]));
+    (new PackMaterializer())->init($kept);
+    (new PackRemover())->uninstall($kept);
+    $hooks = json_decode((string) file_get_contents($kept . '/.codex/hooks.json'), TRUE);
+    $this->assertSame(['hooks' => ['Stop' => [['hooks' => [['type' => 'command', 'command' => 'my-own-stop']]]]]], $hooks);
+    $this->assertFileExists($kept . '/.codex/config.toml');
+  }
+
+  /**
    * A user's own hooks survive; only ours are taken out.
    *
    * The settings.json file is the user's. Removing it wholesale would be the

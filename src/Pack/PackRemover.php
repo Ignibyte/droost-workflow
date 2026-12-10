@@ -130,9 +130,15 @@ final class PackRemover {
       }
     }
 
-    $settings = $this->unwireClaudeSettings($root);
-    if ($settings !== NULL) {
-      $removed[] = $settings;
+    foreach (['.claude/settings.json', PackManifest::CODEX_HOOKS] as $wired) {
+      $settings = $this->unwireGuardHooks($root, $wired);
+      if ($settings !== NULL) {
+        $removed[] = $settings;
+      }
+    }
+    // `.codex` exists for the hooks file alone unless the project had it.
+    if (is_dir($root . '/.codex')) {
+      self::removeIfEmpty($root . '/.codex');
     }
 
     $agents = $this->removeAgentsBlock($root);
@@ -148,10 +154,11 @@ final class PackRemover {
   }
 
   /**
-   * Takes our three guard hooks out of settings.json, leaving every other.
+   * Takes our guard hooks out of a harness's hooks file, leaving every other.
    *
-   * The file is the user's and may carry their own hooks, so this is a
-   * surgical removal keyed the same way `wireClaudeSettings()` adds: by the
+   * Claude Code's settings.json and Codex's hooks.json, which keep hooks in
+   * the same shape. The file is the user's and may carry their own hooks, so
+   * this is a surgical removal keyed the same way init adds them: by the
    * guard's filename plus its mode suffix, independent of the script path it
    * was installed with. An unparseable file is left alone rather than
    * rewritten — rewriting JSON we could not read would destroy hooks we never
@@ -159,12 +166,13 @@ final class PackRemover {
    *
    * @param string $root
    *   The project root.
+   * @param string $relative
+   *   The hooks file, relative to the project.
    *
    * @return string|null
    *   The path, when it changed; NULL when there was nothing of ours in it.
    */
-  private function unwireClaudeSettings(string $root): ?string {
-    $relative = '.claude/settings.json';
+  private function unwireGuardHooks(string $root, string $relative): ?string {
     $path = $root . '/' . $relative;
     if (!is_file($path)) {
       return NULL;

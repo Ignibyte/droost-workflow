@@ -39,9 +39,10 @@ Documentation, the FAQ and the agent-readable docs
   rules mid-run, or running the commands that are the operator's.
 
 It works with any agent that can run commands: `droost init` writes the
-instructions for Claude Code, Codex, Gemini, opencode and Qwen. The guard is
-Claude Code's today; on other agents the gates still hold the run, and the
-report says enforcement was advisory.
+instructions for Claude Code, Codex, Gemini, opencode and Qwen. The guard
+holds Claude Code and Codex, through each one's hooks (Codex runs its hooks
+once you have reviewed them: `/hooks`). On the other agents the gates still
+hold the run, and the report says enforcement was advisory.
 
 ## Install
 
