@@ -12,7 +12,7 @@ namespace Droost\Workflow\Vcs;
  * this without a repository and the one place this package spawns git is
  * visible.
  */
-final class CliVcs implements VcsInterface, RefResolverInterface, AddedFilesInterface, LineCountsInterface, AncestryInterface, CommitsInterface {
+final class CliVcs implements VcsInterface, RefResolverInterface, AddedFilesInterface, LineCountsInterface, AncestryInterface, CommitsInterface, FileHistoryInterface {
 
   /**
    * Constructs a CliVcs.
@@ -284,6 +284,35 @@ final class CliVcs implements VcsInterface, RefResolverInterface, AddedFilesInte
       ];
     }
     return $counts;
+  }
+
+  /**
+   * {@inheritdoc}
+   */
+  public function fileCommits(string $projectRoot, string $path, string $revisions, int $limit = 0): ?array {
+    if ($path === '' || $revisions === '' || str_starts_with($revisions, '-')) {
+      return NULL;
+    }
+    // `--literal-pathspecs`: the path is a file's name, and one holding a
+    // `*` or starting with `:` is not a pattern. `%aI` is the author's time,
+    // which a rebase and a cherry-pick keep; the committer's is when the
+    // branch was last rewritten.
+    $args = ['--literal-pathspecs', 'log', '--format=%H%x09%aI'];
+    if ($limit > 0) {
+      $args[] = '--max-count=' . $limit;
+    }
+    [$exit, $stdout] = $this->git($projectRoot, [...$args, '--end-of-options', $revisions, '--', $path]);
+    if ($exit !== 0) {
+      return NULL;
+    }
+    $commits = [];
+    foreach (explode("\n", $stdout) as $line) {
+      if (preg_match('/^([0-9a-f]{40,64})\t(\S+)$/', trim($line), $m) === 1) {
+        $commits[] = ['commit' => $m[1], 'at' => $m[2]];
+      }
+    }
+
+    return $commits;
   }
 
   /**

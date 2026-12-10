@@ -115,6 +115,7 @@ droost <command> help     one command's arguments
 | `brief` | the project in one answer, from its files |
 | `code:index [--full]` | builds or refreshes the code index |
 | `workflow:<verb>` | the run: `workflow:run`, `workflow:status`, `workflow:criteria`, … (below) |
+| `workflow:audit --since=<commit>` | after the fact: each file of custom code changed since the commit, and whether a completed run accounts for the change ([The guard](docs/guard.md#after-the-fact-workflowaudit)) |
 | `init`, `migrate`, `doctor` | install, move an old lever file, report what droost can see |
 | `guard <verb>` | the guard a harness's hooks call; not for typing |
 

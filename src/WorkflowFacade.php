@@ -18,6 +18,7 @@ use Droost\Workflow\Vcs\AddedFilesInterface;
 use Droost\Workflow\Vcs\AncestryInterface;
 use Droost\Workflow\Vcs\CliVcs;
 use Droost\Workflow\Vcs\CommitsInterface;
+use Droost\Workflow\Vcs\FileHistoryInterface;
 use Droost\Workflow\Vcs\LineCountsInterface;
 use Droost\Workflow\Vcs\RefResolverInterface;
 use Droost\Workflow\Vcs\VcsInterface;
@@ -36,6 +37,7 @@ use Droost\Workflow\Evidence\CheckState;
 use Droost\Workflow\Evidence\DeclarationAudit;
 use Droost\Workflow\Evidence\EvaluationReport;
 use Droost\Workflow\Evidence\EvidenceStore;
+use Droost\Workflow\Evidence\RunCoverage;
 use Droost\Workflow\Evidence\RunSubject;
 use Droost\Workflow\Evidence\ScaffoldRecord;
 use Droost\Workflow\Evidence\Fault;
@@ -2432,6 +2434,53 @@ final class WorkflowFacade {
       'passed' => $passed,
       'gates' => $gates,
     ];
+  }
+
+  /**
+   * Whether each changed file of custom code belongs to a completed run.
+   *
+   * The question asked after the fact, of the repository and the records:
+   * see RunCoverage. Nothing is written.
+   *
+   * @param string $projectRoot
+   *   The repository.
+   * @param string $since
+   *   The commit the changes are counted from: a hash, a branch, a tag.
+   *
+   * @return array{since: array{ref: string, commit: string}, result: string, files: int, covered: list<array{file: string, run: string, by: string}>, in_progress: list<array{file: string, run: string, by: string}>, uncovered: list<array{file: string, change: string, named_by: list<array{run: string, state: string}>}>, runs: array{completed: int, open: int, other: int}}
+   *   The audit: `result` is `covered`, `in_progress` when a change is only
+   *   an open run's, or `uncovered`.
+   *
+   * @throws \InvalidArgumentException
+   *   When the project is not a git repository, the commit is not one here
+   *   or is not behind HEAD, or the repository cannot say what changed.
+   */
+  public function audit(string $projectRoot, string $since): array {
+    $vcs = $this->vcs;
+    if (!$vcs instanceof FileHistoryInterface || !$vcs instanceof RefResolverInterface || !$vcs instanceof AncestryInterface
+      || !$vcs->isRepository($projectRoot)) {
+      throw new \InvalidArgumentException('audit reads what changed from git, and this project is not a git repository it can read.');
+    }
+    $commit = $vcs->resolveCommit($projectRoot, $since);
+    if ($commit === NULL) {
+      throw new \InvalidArgumentException(sprintf('audit --since=%s: that is not a commit in this repository.', $since));
+    }
+    if ($vcs->descends($projectRoot, $commit) === FALSE) {
+      throw new \InvalidArgumentException(sprintf(
+        'audit --since=%s: that commit is not behind HEAD, so "changed since" has no one answer. '
+        . 'Name where this branch left it: --since=$(git merge-base %s HEAD).',
+        $since,
+        $since,
+      ));
+    }
+    $coverage = new RunCoverage($vcs, WorkflowConfig::load($projectRoot)->customCode, $this->now());
+    $audit = $coverage->since($projectRoot, $commit);
+    if ($audit === NULL) {
+      throw new \InvalidArgumentException('audit could not read what changed from git (a diff, a status or a log failed).');
+    }
+    $result = $audit['uncovered'] !== [] ? 'uncovered' : ($audit['in_progress'] !== [] ? 'in_progress' : 'covered');
+
+    return ['since' => ['ref' => $since, 'commit' => $commit], 'result' => $result] + $audit;
   }
 
   /**
