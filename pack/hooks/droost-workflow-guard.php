@@ -481,7 +481,7 @@ $guardInput = is_array($payload['tool_input'] ?? NULL) ? $payload['tool_input'] 
 $harness = guard_harness($argv);
 $GLOBALS['workflow_guard_harness'] = $harness;
 // Only the translator writes these, and only for the harness it translates.
-unset($payload['droost_writes'], $payload['droost_unreadable'], $payload['droost_command']);
+unset($payload['droost_writes'], $payload['droost_unreadable'], $payload['droost_command'], $payload['droost_held_in']);
 $translated = guard_payload_for($harness, $payload, $mode, $root);
 if ($translated !== $payload) {
   $payload = $translated;
@@ -509,6 +509,13 @@ $guardEvent = guard_event($mode, $payload);
 $GLOBALS['workflow_guard_input'] = is_string($payload['droost_command'] ?? NULL)
   ? ['command' => $payload['droost_command']] + $guardInput
   : $guardInput;
+// A CODEX COMMAND RUNS WHERE IT WAS READ, OR NOT AT ALL. Set up before any
+// rule can allow it; a refusal leaves through `guard_refuse()` and hands
+// Codex nothing to run.
+if ($harness === 'codex' && $mode === 'operator-commands'
+  && is_string($payload['droost_held_in'] ?? NULL) && is_string($payload['droost_command'] ?? NULL)) {
+  guard_codex_hold($payload['droost_held_in'], $payload['droost_command']);
+}
 // A PATCH NOBODY COULD READ IS NOT ONE THE WALL LETS THROUGH (as F-477 is
 // for a payload). Refused where a write is judged; a note after the call has
 // nothing to refuse.
@@ -1998,6 +2005,16 @@ function operator_commands_guard(string $stdin, string $root, string $stateDir):
         $unhooked,
       ));
     }
+    // CODEX'S PATCH TOOL IS ALSO A PROGRAM ON ITS SHELL'S PATH. Typed as a
+    // command, `apply_patch <<'EOF' …` edits the files it names, and Codex
+    // 0.154 tells only its shell hook: the edit wall, which reads a patch
+    // file by file, was never asked (measured with a live session,
+    // 2026-12-10: two files added, no `apply_patch` hook call for either).
+    if (($GLOBALS['workflow_guard_harness'] ?? '') === 'codex' && operator_commands_codex_patches($verbHead)) {
+      guard_refuse('codex-patch-in-shell', 'droost workflow: this shell command runs Codex\'s patch program, '
+        . 'which edits files without the edit wall reading them. Make the edit with the apply_patch tool itself '
+        . '(a tool call, not a shell command): the same patch, and each file in it is judged.');
+    }
     $which = NULL;
     // BOTH SPELLINGS, for all three. These matched the drush verb only,
     // and the standalone binary grew the same three commands on 2026-09-15 —
@@ -2192,6 +2209,27 @@ function operator_commands_codex_unhooked(array $head, array $tokens): ?string {
   }
 
   return NULL;
+}
+
+/**
+ * Whether an invocation runs Codex's patch program from a shell.
+ *
+ * By either of its names, wherever the program sits, and by the flag the
+ * `codex` binary takes to act as it.
+ *
+ * @param list<string> $head
+ *   The invocation's unwrapped tokens.
+ *
+ * @return bool
+ *   TRUE when it does.
+ */
+function operator_commands_codex_patches(array $head): bool {
+  $words = array_map(static fn (string $t): string => strtolower(trim(ltrim($t, "\x01"), '\'"')), $head);
+  if (in_array(basename($words[0] ?? ''), ['apply_patch', 'applypatch'], TRUE)) {
+    return TRUE;
+  }
+
+  return basename($words[0] ?? '') === 'codex' && in_array('--codex-run-as-apply-patch', $words, TRUE);
 }
 
 /**
@@ -8912,13 +8950,20 @@ function guard_payload_for(string $harness, array $payload, string $mode = '', s
  *     A patch this cannot read is marked (`droost_unreadable`) and the wall
  *     refuses it: a call nobody read has not been allowed.
  *
- *   * A COMMAND RUNS WHERE THE CALL SAYS. Codex's shell tool takes a
- *     `workdir`, its models are told to set one and not to `cd`, and the
- *     payload's `cwd` is that directory. The shell rules follow a `cd` from
- *     the project root, so `rm run.json` with the state directory as its
- *     workdir was read at the root, where no run.json is. Before the wall,
- *     the command is given the `cd` it ran under, and the rules follow it as
- *     they follow any other.
+ *   * A COMMAND RUNS WHERE THE CALL SAYS, AND THE HOOK IS NOT ALWAYS TOLD
+ *     WHERE. Codex's shell tool takes a `workdir`, and its models are told to
+ *     set one and not to `cd`. The shell rules follow a `cd` from the project
+ *     root, so `rm run.json` with the state directory as its workdir is read
+ *     at the root, where no run.json is. Codex's source hands the hook that
+ *     directory as the payload's `cwd`; Codex 0.154 does not (measured with a
+ *     live session, 2026-12-10: `ls` with `workdir=sub` arrived with the
+ *     session's directory as `cwd`, nothing else in the payload, and the hook
+ *     itself started in the session's directory). So two things are done.
+ *     When `cwd` is not the root, the command is given that `cd` before the
+ *     wall, and the rules follow it as they follow any other. And the
+ *     directory the rules read from is named (`droost_held_in`), so that an
+ *     allowed command is handed back to Codex with one line before it that
+ *     stops it anywhere else: see `guard_codex_hold()`.
  *
  * A payload already in droost's shape passes through unchanged, which is
  * what the guard hands itself for each file of a patch.
@@ -8968,15 +9013,111 @@ function guard_payload_from_codex(array $payload, string $mode, string $root): a
     $payload['tool_input'] = [];
     return $payload;
   }
+  // The line this guard put before a command (below) is not the agent's: a
+  // note after the call reads the command as it was written.
+  if (is_array($input) && is_string($input['command'] ?? NULL)) {
+    $written = guard_codex_without_hold($input['command']);
+    if ($written !== $input['command']) {
+      $input['command'] = $written;
+      $payload['tool_input']['command'] = $written;
+    }
+  }
   if ($mode === 'operator-commands' && is_array($input) && is_string($input['command'] ?? NULL) && $input['command'] !== '') {
     $real = realpath($cwd);
     if ($real !== FALSE && $rootReal !== FALSE && $real !== $rootReal) {
       $payload['droost_command'] = $input['command'];
       $payload['tool_input']['command'] = "cd '" . str_replace("'", "'\\''", $real) . "' && " . $input['command'];
     }
+    // Where the rules read the command from, for the line that holds it there.
+    $held = $real !== FALSE ? $real : $rootReal;
+    if ($held !== FALSE) {
+      $payload['droost_held_in'] = $held;
+      $payload['droost_command'] = $input['command'];
+    }
   }
 
   return $payload;
+}
+
+/**
+ * The line that stops a Codex command outside the directory it was read in.
+ *
+ * `sh` does the test, whatever shell Codex starts the command with, and `-ef`
+ * compares the two directories themselves and not how they are spelled.
+ *
+ * @param string $directory
+ *   The directory the rules read the command from.
+ *
+ * @return string
+ *   One line of shell, with its line break.
+ */
+function guard_codex_hold_line(string $directory): string {
+  return 'sh -c \'[ . -ef "$0" ] || { echo "droost workflow: this command was started in a directory the guard did not read it from. '
+    . 'Leave workdir unset and cd inside the command." >&2; exit 97; }\' \''
+    . str_replace("'", "'\\''", $directory) . "' || exit 97\n";
+}
+
+/**
+ * A Codex command without the line this guard put before it.
+ *
+ * @param string $command
+ *   The command as Codex sent it.
+ *
+ * @return string
+ *   The command as the agent wrote it.
+ */
+function guard_codex_without_hold(string $command): string {
+  $pattern = '/^sh -c \'\[ \. -ef "\$0" \] \|\| \{ echo "droost workflow: [^"\n]*" >&2; exit 97; \}\' \'(?:[^\'\n]|\'\\\\\'\')*\' \|\| exit 97\n/';
+  $without = preg_replace($pattern, '', $command, 1);
+
+  return is_string($without) ? $without : $command;
+}
+
+/**
+ * Hands Codex an allowed command that runs only where the rules read it.
+ *
+ * Codex 0.154 starts a shell command in the call's `workdir` and tells a hook
+ * nothing about it, so `rm run.json` with the state directory as its workdir
+ * was read at the project root and allowed. A hook cannot learn the
+ * directory. It can say where the command may run: Codex takes a rewritten
+ * command from a PreToolUse hook (`updatedInput`, which it accepts only with
+ * `permissionDecision: allow`), keeps the call's workdir, sandbox and
+ * approval as they were, and runs what it was handed. So an allowed command
+ * goes back with one line before it that exits 97 anywhere but the directory
+ * the rules read from, and an agent that wants another directory writes the
+ * `cd` into the command, where the rules follow it. Measured with a live
+ * Codex 0.154 session (2026-12-10): a call with `workdir=sub` stopped at that
+ * line, the same command with `cd sub &&` ran, and a read-only sandbox still
+ * refused a write the hook had answered `allow` to.
+ *
+ * Whatever a soft wall printed for the operator is kept: Codex reads one
+ * JSON object from a hook, so the two are joined.
+ *
+ * @param string $directory
+ *   The directory the rules read the command from.
+ * @param string $command
+ *   The command as the agent wrote it.
+ */
+function guard_codex_hold(string $directory, string $command): void {
+  ob_start();
+  register_shutdown_function(static function () use ($directory, $command): void {
+    $said = (string) ob_get_clean();
+    $failed = error_get_last();
+    if (in_array($GLOBALS['workflow_guard_verdict'] ?? '', ['refuse', 'crash'], TRUE)
+      || ($failed !== NULL && ($failed['type'] & (E_ERROR | E_PARSE | E_CORE_ERROR | E_COMPILE_ERROR | E_USER_ERROR)) !== 0)) {
+      echo $said;
+      return;
+    }
+    $answer = json_decode($said, TRUE);
+    $answer = is_array($answer) ? $answer : [];
+    $answer['hookSpecificOutput'] = [
+      'hookEventName' => 'PreToolUse',
+      'permissionDecision' => 'allow',
+      'updatedInput' => ['command' => guard_codex_hold_line($directory) . $command],
+    ];
+    $json = json_encode($answer, JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE);
+    echo $json === FALSE ? $said : $json;
+  });
 }
 
 /**

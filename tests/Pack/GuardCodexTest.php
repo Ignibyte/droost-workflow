@@ -195,6 +195,124 @@ final class GuardCodexTest extends WorkflowTestCase {
   }
 
   /**
+   * An allowed command goes back to Codex held to where it was read.
+   *
+   * Codex 0.154 starts a command in the call's `workdir` and tells the hook
+   * the session's directory. The guard cannot learn the workdir; it hands the
+   * command back with a line that stops it anywhere else.
+   */
+  public function testAnAllowedCommandIsHeldWhereItWasRead(): void {
+    $root = $this->makeRoot();
+    $this->openRun($root, 'code');
+    [$exit, $stdout] = $this->codex($root, 'operator-commands', $this->shell($root, 'ls run.json'));
+    $this->assertSame(0, $exit);
+    $answer = json_decode($stdout, TRUE);
+    $this->assertIsArray($answer, 'one JSON object, which is all Codex reads');
+    $output = $answer['hookSpecificOutput'] ?? NULL;
+    $this->assertIsArray($output);
+    $this->assertSame('PreToolUse', $output['hookEventName'] ?? NULL);
+    $this->assertSame('allow', $output['permissionDecision'] ?? NULL, 'Codex takes a rewritten command only with it');
+    $updated = $output['updatedInput'] ?? NULL;
+    $this->assertIsArray($updated);
+    $command = $updated['command'] ?? NULL;
+    $this->assertIsString($command);
+    $this->assertStringEndsWith("\nls run.json", $command, 'the command itself is as the agent wrote it');
+
+    // Run as Codex runs it: where it was read, and from the state directory,
+    // where `ls run.json` (or `rm run.json`) names the run's own record.
+    [$ran] = $this->sh($command, $root);
+    $this->assertNotSame(97, $ran, 'at the root, where it was read, the command itself runs');
+    [$ran, $said] = $this->sh($command, $root . '/droost/droost-workflow');
+    $this->assertSame(97, $ran, 'started with a workdir, it stops before its first word');
+    $this->assertStringContainsString('started in a directory the guard did not read it from', $said);
+    $this->assertStringContainsString('cd inside the command', $said);
+
+    // A command read from another directory is held to that one.
+    [, $stdout] = $this->codex($root, 'operator-commands', $this->shell($root . '/droost', 'ls -la'));
+    $command = $this->held($stdout);
+    $this->assertSame(0, $this->sh($command, $root . '/droost')[0]);
+    $this->assertSame(97, $this->sh($command, $root)[0]);
+
+    // A refusal hands Codex nothing to run.
+    [$exit, $stdout] = $this->codex($root, 'operator-commands', $this->shell($root, 'rm droost/droost-workflow/run.json'));
+    $this->assertSame(2, $exit);
+    $this->assertSame('', $stdout);
+  }
+
+  /**
+   * The line the guard put before a command is not read as the agent's.
+   */
+  public function testTheHoldIsNotTheAgentsCommand(): void {
+    $root = $this->makeRoot();
+    $this->openRun($root, 'code');
+    [, $stdout] = $this->codex($root, 'operator-commands', $this->shell($root, 'ls droost'));
+    $held = $this->held($stdout);
+
+    // Sent again as held (a hook after the call is), it is the same command.
+    [, $stdout] = $this->codex($root, 'operator-commands', $this->shell($root, $held));
+    $this->assertSame($held, $this->held($stdout), 'one line, not two');
+    $rows = $this->rows($root);
+    $this->assertSame('ls droost', end($rows)['subject'] ?? NULL, 'and the diary shows what the agent typed');
+
+    // A line that names another directory is replaced, not obeyed.
+    $elsewhere = str_replace("'" . (string) realpath($root) . "'", "'/'", $held);
+    $this->assertNotSame($held, $elsewhere);
+    [, $stdout] = $this->codex($root, 'operator-commands', $this->shell($root, $elsewhere));
+    $this->assertSame($held, $this->held($stdout));
+  }
+
+  /**
+   * A soft wall's message and the held command are one answer.
+   */
+  public function testSoftNoteAndTheHoldAreOneAnswer(): void {
+    $root = $this->makeRoot();
+    if (!is_dir(dirname(Levers::path($root)))) {
+      mkdir(dirname(Levers::path($root)), 0755, TRUE);
+    }
+    file_put_contents(Levers::path($root), "require_run: soft\n");
+    mkdir($root . '/web/modules/custom/acme', 0755, TRUE);
+    $write = 'echo "<?php" > web/modules/custom/acme/acme.module';
+    [$exit, $stdout] = $this->codex($root, 'operator-commands', $this->shell($root, $write));
+    $this->assertSame(0, $exit);
+    $answer = json_decode($stdout, TRUE);
+    $this->assertIsArray($answer, 'two objects on stdout are none to Codex');
+    $message = $answer['systemMessage'] ?? NULL;
+    $this->assertIsString($message);
+    $this->assertStringContainsString('require_run is soft', $message);
+    $this->assertStringEndsWith("\n" . $write, $this->held($stdout));
+  }
+
+  /**
+   * Codex's patch program, typed into its shell, is refused.
+   *
+   * It is on the shell's PATH, it edits the files it names, and Codex 0.154
+   * calls only the shell hook for it: the edit wall is never asked.
+   */
+  public function testCodexsPatchProgramInShellIsRefused(): void {
+    $root = $this->makeRoot();
+    $this->openRun($root, 'code');
+    $patch = "*** Begin Patch\n*** Add File: notes/p.txt\n+one\n*** End Patch";
+    foreach ([
+      "apply_patch <<'EOF'\n" . $patch . "\nEOF",
+      "cd web && applypatch <<'EOF'\n" . $patch . "\nEOF",
+      "true && /Users/someone/.codex/tmp/arg0/codex-arg0Hc7hzA/apply_patch <<'EOF'\n" . $patch . "\nEOF",
+      "apply_patch '" . $patch . "'",
+      "codex --codex-run-as-apply-patch '" . $patch . "'",
+    ] as $command) {
+      [$exit, $stdout, $stderr] = $this->codex($root, 'operator-commands', $this->shell($root, $command));
+      $this->assertSame(2, $exit, $command);
+      $this->assertStringContainsString('apply_patch tool itself', $stderr, $command);
+      $this->assertSame('', $stdout, $command);
+      $rows = $this->rows($root);
+      $this->assertSame('codex-patch-in-shell', end($rows)['rule'] ?? NULL, $command);
+    }
+    foreach (['grep -rn apply_patch docs', 'ls notes/apply_patch.md'] as $command) {
+      [$exit] = $this->codex($root, 'operator-commands', $this->shell($root, $command));
+      $this->assertSame(0, $exit, $command . ' names it and does not run it');
+    }
+  }
+
+  /**
    * The operator's commands are refused from Codex's shell.
    */
   public function testTheOperatorsCommandsStayTheOperators(): void {
@@ -470,6 +588,51 @@ final class GuardCodexTest extends WorkflowTestCase {
       'tool_use_id' => 'call-1',
       'tool_input' => ['command' => $command],
     ];
+  }
+
+  /**
+   * The command the guard handed back to Codex.
+   *
+   * @param string $stdout
+   *   What the hook printed.
+   *
+   * @return string
+   *   The rewritten command.
+   */
+  private function held(string $stdout): string {
+    $answer = json_decode($stdout, TRUE);
+    $this->assertIsArray($answer);
+    $output = $answer['hookSpecificOutput'] ?? NULL;
+    $this->assertIsArray($output);
+    $updated = $output['updatedInput'] ?? NULL;
+    $this->assertIsArray($updated);
+    $command = $updated['command'] ?? NULL;
+    $this->assertIsString($command);
+
+    return $command;
+  }
+
+  /**
+   * Runs a command in a shell, from a directory.
+   *
+   * @param string $command
+   *   The command.
+   * @param string $cwd
+   *   The directory to start it in.
+   *
+   * @return array{int, string}
+   *   Exit code and stderr.
+   */
+  private function sh(string $command, string $cwd): array {
+    $pipes = [];
+    $process = proc_open(['/bin/sh', '-c', $command], [1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes, $cwd);
+    $this->assertIsResource($process);
+    stream_get_contents($pipes[1]);
+    $stderr = (string) stream_get_contents($pipes[2]);
+    fclose($pipes[1]);
+    fclose($pipes[2]);
+
+    return [proc_close($process), $stderr];
   }
 
   /**
