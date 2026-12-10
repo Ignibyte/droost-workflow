@@ -138,18 +138,31 @@ session could do unheld until 1.4.0 are refused as they are for Claude Code:
 | Edit outside the phase it is in | the plan wall, on `apply_patch` and on the shell |
 | Lower the preset, switch a gate off, waive a gate, run `bypass` | the protected paths and the operator's commands, kept from the agent's shell |
 
-**What the guard does with Codex's calls.** Two things differ from Claude
-Code's, and the translator answers both (checked against Codex 0.154's hook
-schema and source on 2026-12-10):
+**What the guard does with Codex's calls.** Three things differ from Claude
+Code's (checked against Codex 0.154's hook schema and source, and against a
+live Codex 0.154 session, on 2026-12-10):
 
 - **An edit is a patch.** `apply_patch` sends one string that can add,
   change, move and delete several files. The guard reads the files out of it
   and judges each as the Write or Edit it is, so one refused file refuses the
   patch. A patch it cannot read is refused.
-- **A command runs where the call says.** Codex's shell takes a working
-  directory, and its models set one and do not `cd`. The guard reads the
-  command from that directory, so `rm run.json` run from inside the state
-  directory is refused as `rm droost/droost-workflow/run.json` is.
+- **A command runs only where the guard read it.** Codex's shell takes a
+  working directory (`workdir`), and its models set one and do not `cd`.
+  Codex 0.154 does not tell a hook that directory: the hook is handed the
+  session's. Read from there, `rm run.json` with the state directory as its
+  workdir names no file. So the guard hands every allowed command back to
+  Codex with one line before it, which exits 97 anywhere but the directory
+  the guard read the command from. A command that needs another directory
+  carries its own `cd`, and the guard follows it: `cd droost/droost-workflow
+  && rm run.json` is refused as `rm droost/droost-workflow/run.json` is.
+  When Codex does hand the hook the call's directory (its source does), the
+  guard reads the command from there and holds it there. Codex shows the
+  command with that line in front. The call's sandbox and approval are
+  Codex's and unchanged.
+- **The patch program is not a shell command.** Codex puts `apply_patch` on
+  its shell's PATH, and typed as a command it edits files with only the
+  shell hook called. The guard refuses it there and says to use the
+  `apply_patch` tool, where each file is judged.
 
 A `codex` command that would start a second Codex without its hooks
 (`--disable hooks`, `-c features.hooks=false`, `--ignore-user-config`, a
@@ -186,6 +199,10 @@ today:
 - **Tools the hooks do not see.** Codex's hosted tools (web search) raise no
   hook, and `js_repl`, off by default, can write a file the guard never
   reads as a patch.
+- **Another hook that rewrites commands.** Codex keeps one rewrite per call,
+  from the hook that finished last. A second PreToolUse hook on the shell
+  that also rewrites the command can replace the guard's line, and the
+  command then runs in whatever workdir it was given.
 - **Subagents.** A seeker's ledger is marked `unverified` on Codex: the
   record of which subagent returned is Claude Code's.
 - **The operator can switch hooks off**, for a session or for good. That is
