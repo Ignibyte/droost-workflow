@@ -274,6 +274,9 @@ final class WorkflowFacade {
         'hooks' => $config->hooks,
         'walls' => $config->walls,
         'operator_only' => $config->operatorOnly,
+        // Who may edit the site's settings.php: operator (the default) or
+        // agent. The guard reads the same key.
+        'site_settings' => $config->siteSettings,
       ],
       // The adoption baseline: present or not, honoured or not, what each
       // gate inherits — so "why did phpstan pass over 123 errors" is

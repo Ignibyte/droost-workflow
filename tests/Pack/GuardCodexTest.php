@@ -399,6 +399,32 @@ final class GuardCodexTest extends WorkflowTestCase {
   }
 
   /**
+   * A patch that writes `site_settings` into the lever file is refused.
+   *
+   * The lever that opens settings.php to the agent is the operator's, and a
+   * patch's text does not travel with the file it names.
+   */
+  public function testPatchCannotSetTheSiteSettingsLever(): void {
+    $root = $this->makeRoot();
+    mkdir($root . '/droost', 0755, TRUE);
+    file_put_contents($root . '/droost/droost.yml', "preset: medium\n");
+    $lever = ['*** Update File: droost/droost.yml', '@@', ' preset: medium', '+site_settings: agent'];
+    $note = ['*** Add File: notes/today.md', '+a note'];
+    foreach ([$lever, [...$lever, ...$note], [...$note, ...$lever]] as $lines) {
+      [$exit, , $stderr] = $this->codex($root, 'pre-tool-use', $this->patch($root, $lines));
+      $this->assertSame(2, $exit, implode(' / ', $lines));
+      $this->assertStringContainsString('It is the OPERATOR\'s to set, run or no run', $stderr);
+    }
+    [$exit, , $stderr] = $this->codex($root, 'pre-tool-use', $this->patch($root, [
+      '*** Update File: droost/droost.yml',
+      '@@',
+      '-preset: medium',
+      '+preset: high',
+    ]));
+    $this->assertSame(0, $exit, 'another lever is still patched between runs: ' . $stderr);
+  }
+
+  /**
    * A patch the guard cannot read is refused, not let through.
    */
   public function testPatchNobodyCouldReadIsRefused(): void {

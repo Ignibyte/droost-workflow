@@ -53,6 +53,7 @@ final class WorkflowConfig {
     'hooks',
     'walls',
     'operator_only',
+    'site_settings',
     'lead',
     'panel',
     'tests',
@@ -202,6 +203,10 @@ final class WorkflowConfig {
    *   Whether plan's hold asks the human (`tests.ask`) if this ticket gets
    *   unit tests and if its browser check is saved as a spec; until they say
    *   yes, neither is written (owner, 2026-10-30).
+   * @param string $siteSettings
+   *   Who may edit the site's settings.php (`site_settings`): `operator`,
+   *   the default, or `agent`. The guard reads it; the files settings.php
+   *   includes are the operator's either way.
    */
   private function __construct(
     public readonly Mode $mode,
@@ -231,6 +236,7 @@ final class WorkflowConfig {
     public readonly array $panelTabs = [],
     public readonly string $panelOpen = 'auto',
     public readonly bool $askTests = FALSE,
+    public readonly string $siteSettings = 'operator',
   ) {}
 
   /**
@@ -503,6 +509,7 @@ final class WorkflowConfig {
         self::readPanelTabs($root, $source),
         self::readPanelOpen($root, $source),
         self::readAskTests($root, $source, $base->name),
+        self::readSiteSettings($root, $source),
       );
     }
     catch (DataError $e) {
@@ -1276,6 +1283,33 @@ final class WorkflowConfig {
       throw ConfigError::unknownLead($source, $lead);
     }
     return $lead;
+  }
+
+  /**
+   * Reads who may edit the site's settings.php.
+   *
+   * @param \Droost\Workflow\Support\TypedArray $root
+   *   The document root.
+   * @param string $source
+   *   The document label.
+   *
+   * @return string
+   *   `operator` (the default) or `agent`.
+   *
+   * @throws \Droost\Workflow\Config\ConfigError
+   *   When the value is neither.
+   * @throws \Droost\Workflow\Support\DataError
+   *   When the value is not a string.
+   */
+  private static function readSiteSettings(TypedArray $root, string $source): string {
+    if (!$root->has('site_settings')) {
+      return 'operator';
+    }
+    $holder = $root->string('site_settings');
+    if (!in_array($holder, ['operator', 'agent'], TRUE)) {
+      throw ConfigError::unknownSiteSettings($source, $holder);
+    }
+    return $holder;
   }
 
   /**

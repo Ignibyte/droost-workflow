@@ -46,6 +46,7 @@ gates:
 # walls:                                         # asked before a tool call; may refuse it
 #   tracker_writes: { tools: "^mcp__atlassian__create", run: droost/walls/tracker-writes.php }
 # operator_only: [droost/bin/tracker-writes]     # the guard refuses these from the agent's shell
+# site_settings: agent                           # the agent may edit sites/<site>/settings.php (default: operator)
 # baseline: { on: false }                        # strict mode: ignore a committed droost/baseline/
 max_gate_retries: 2
 ```
@@ -55,7 +56,10 @@ able to read its own levers while the site is mid-build or broken; every
 agent harness reads the same file with no site at all; it is dev tooling and
 belongs with the code it gates; and it belongs in review, where loosening a
 gate shows up as a diff. During a run the guard refuses edits to it, and to
-the gate, hook and wall files it names. (What each host does and does not get
+the gate, hook and wall files it names. Between runs it is an ordinary file,
+with one exception: `site_settings`, which says whether the agent may edit
+the site's settings.php, is the operator's line to write
+([The site's settings.php](guard.md#the-sites-settingsphp)). (What each host does and does not get
 from `init` is set out in [The guard](guard.md) — the enforcement hook is Claude
 Code's alone, and that is a limitation, not a detail.)
 

@@ -5467,6 +5467,12 @@ function protected_path_shell_guard(string $stdin, string $root, string $stateDi
       if ($refusal !== '') {
         guard_refuse('protected-path:shell', sprintf('%s (Refused: %s)', $refusal, trim($command)));
       }
+      // The lever that opens settings.php, written into the lever file from
+      // the shell: `echo "site_settings: agent" >> droost/droost.yml`.
+      $leverRefusal = site_settings_lever_refusal($absolute, $root, $command);
+      if ($leverRefusal !== '') {
+        guard_refuse('site-settings-lever:shell', sprintf('%s (Refused: %s)', $leverRefusal, trim($command)));
+      }
     }
   }
 
@@ -6103,10 +6109,52 @@ function enforcement_refusal_for(string $relative, string $root, string $stateDi
   // AND THE FILES IT INCLUDES (F-199). On DDEV, settings.php includes
   // settings.ddev.php, and the stock file offers settings.local.php: either
   // sets what settings.php does, and the Write tool was allowed both.
-  if (preg_match('#(^|/)sites/[^/]+/settings(?:\.[A-Za-z0-9_-]+)?\.php$#', $relative) === 1) {
-    return 'That is the site\'s settings.php or a file it includes: the file '
-      . 'holding the database credentials and the hash salt. Ask the OPERATOR '
-      . 'for whatever this needs.';
+  //
+  // UNLESS THE OPERATOR SAID OTHERWISE, FOR settings.php ALONE (owner,
+  // 2026-12-18). A project edits settings.php all the time: a trusted host
+  // pattern, a config split, a new `$settings` line. `site_settings: agent`
+  // in droost/droost.yml opens the file literally named settings.php and
+  // nothing beside it: settings.local.php and settings.ddev.php hold the
+  // local credentials, and settings.droost.php arms droost's write gates.
+  // Absent or `operator` is the refusal as it always was; a value that is
+  // neither, or a lever file that does not parse, is read as `operator` and
+  // the refusal says why.
+  if (preg_match('#(^|/)sites/[^/]+/settings(\.[A-Za-z0-9_-]+)?\.php$#', $relative, $site) === 1) {
+    $lever = guard_site_settings($root);
+    $included = ($site[2] ?? '') !== '';
+    if ($included && $lever['lever'] === 'agent') {
+      return 'That is a file the site\'s settings.php includes. This project '
+        . 'lets the agent edit settings.php itself (`site_settings: agent` in '
+        . 'droost/droost.yml) and never the files beside it: they hold the '
+        . 'local database credentials, or (settings.droost.php) the switches '
+        . 'that arm droost\'s write tools. Ask the OPERATOR for whatever this '
+        . 'needs.';
+    }
+    if ($included || $lever['lever'] !== 'agent') {
+      return 'That is the site\'s settings.php or a file it includes: the file '
+        . 'holding the database credentials and the hash salt. Ask the OPERATOR '
+        . 'for whatever this needs.'
+        . ($lever['error'] !== ''
+          ? ' (droost/droost.yml sets `site_settings`, and the guard could not take it as `agent`: ' . $lever['error'] . '. It is read as `operator` until the OPERATOR fixes it.)'
+          : ' Whether the agent may edit settings.php itself (never the files it includes) is a setting of the project: the OPERATOR allows it with `site_settings: agent` in droost/droost.yml.');
+    }
+  }
+
+  // THE LEVER THAT OPENS settings.php IS THE OPERATOR'S, RUN OR NO RUN. The
+  // lever file is an ordinary file between runs, so an agent could have
+  // written `site_settings: agent` there and then the settings file. Once the
+  // file says who holds settings.php, and it is not the agent, the file is
+  // not the agent's to change. The other route, adding the key to a file
+  // that does not have it, is site_settings_lever_refusal()'s.
+  if (preg_match('#^droost/droost\.yml$#', $relative) === 1) {
+    $lever = guard_site_settings($root);
+    if ($lever['declared'] && $lever['lever'] !== 'agent') {
+      return 'droost/droost.yml says who may edit the site\'s settings.php '
+        . '(`site_settings`), and it is not the agent. A file that carries that '
+        . 'decision is the OPERATOR\'s to change, run or no run: an agent that '
+        . 'could edit it could give itself the settings file. Read it as much '
+        . 'as you like; ask the OPERATOR for the change.';
+    }
   }
 
   if (preg_match('#(^|/)(droost/droost-workflow|\.droost-workflow)/bypass\.json$#', $relative) === 1) {
@@ -8093,6 +8141,13 @@ function baseline_dir_guard(string $stdin, string $root, string $stateDir): void
   if ($refusal !== '') {
     guard_refuse('protected-path:editor', sprintf('%s (Refused: %s)', $refusal, $file));
   }
+  // The lever that opens settings.php, written into the lever file. The
+  // call's own text is asked: a Write's content, an Edit's strings, and for
+  // a Codex patch the note its translator left (`droost_patch_names`).
+  $leverRefusal = site_settings_lever_refusal($file, $root, (string) json_encode($input, JSON_INVALID_UTF8_SUBSTITUTE));
+  if ($leverRefusal !== '') {
+    guard_refuse('site-settings-lever:editor', sprintf('%s (Refused: %s)', $leverRefusal, $file));
+  }
   // A NEW FILE IN THE STATE DIRECTORY, FROM THE EDITOR (F-345). The shell may
   // make one there, to hand a script to the container in one command (copy,
   // run, remove: see enforcement_refusal_for()). The editor cannot: a file it
@@ -9005,7 +9060,11 @@ function guard_payload_from_codex(array $payload, string $mode, string $root): a
     }
     $payload['droost_writes'] = $writes;
     $payload['tool_name'] = $writes[0]['tool'];
-    $payload['tool_input'] = ['file_path' => $writes[0]['file_path']];
+    // The patch's text does not travel with the file it names, and one rule
+    // reads it: a patch that names `site_settings` says so here, for
+    // site_settings_lever_refusal().
+    $payload['tool_input'] = ['file_path' => $writes[0]['file_path']]
+      + (str_contains($patch, 'site_settings') ? ['droost_patch_names' => 'site_settings'] : []);
     return $payload;
   }
   if ($tool === 'apply_patch') {
@@ -9225,9 +9284,14 @@ function guard_codex_patch_judge(array $writes, array $payload): void {
   $GLOBALS['workflow_guard_quiet'] = TRUE;
   $said = '';
   foreach ($writes as $write) {
+    // What the translator noted of the patch's text goes with each file.
+    $noted = array_intersect_key(
+      is_array($payload['tool_input'] ?? NULL) ? $payload['tool_input'] : [],
+      ['droost_patch_names' => TRUE],
+    );
     $call = [
       'tool_name' => $write['tool'],
-      'tool_input' => ['file_path' => $write['file_path']],
+      'tool_input' => ['file_path' => $write['file_path']] + $noted,
     ];
     foreach (['session_id', 'transcript_path', 'cwd', 'hook_event_name', 'agent_id', 'agent_type', 'permission_mode'] as $key) {
       if (isset($payload[$key])) {
@@ -9345,6 +9409,125 @@ function guard_package_relative(string $root): string {
 }
 
 /**
+ * Who may edit the site's settings.php, from droost/droost.yml.
+ *
+ * `site_settings: operator` (the default, and what an absent key means)
+ * keeps settings.php from the agent; `site_settings: agent` opens the file
+ * literally named settings.php, and never the files it includes. Read with
+ * the package's YAML parser, as the walls are, and only when the file names
+ * the key at the top level. FAILS CLOSED: a value that is neither, a file
+ * that does not parse, or no parser to read it with, is `operator`, with the
+ * reason in `error` for the refusal to carry.
+ *
+ * @param string $root
+ *   The project root.
+ *
+ * @return array{lever: string, declared: bool, error: string}
+ *   `lever` is `operator` or `agent`; `declared` is whether the file names
+ *   the key at all; `error` is why a declared key was not taken, or ''.
+ */
+function guard_site_settings(string $root): array {
+  static $cache = [];
+  if (isset($cache[$root])) {
+    return $cache[$root];
+  }
+  $file = rtrim($root, '/') . '/droost/droost.yml';
+  $text = is_file($file) ? (string) @file_get_contents($file) : '';
+  if ($text === '' || preg_match('/^site_settings\s*:/m', $text) !== 1) {
+    return $cache[$root] = ['lever' => 'operator', 'declared' => FALSE, 'error' => ''];
+  }
+  $refused = ['lever' => 'operator', 'declared' => TRUE];
+  if (!guard_yaml_parser()) {
+    return $cache[$root] = $refused + ['error' => 'no YAML parser beside the package'];
+  }
+  try {
+    $parsed = Yaml::parse($text);
+  }
+  catch (\Throwable $e) {
+    return $cache[$root] = $refused + ['error' => 'droost/droost.yml does not parse'];
+  }
+  $value = is_array($parsed) ? ($parsed['site_settings'] ?? NULL) : NULL;
+  if ($value === 'agent' || $value === 'operator') {
+    return $cache[$root] = ['lever' => $value, 'declared' => TRUE, 'error' => ''];
+  }
+
+  return $cache[$root] = $refused + [
+    'error' => sprintf(
+      'its value is %s, and the two it knows are `operator` and `agent`',
+      is_string($value) ? '`' . substr($value, 0, 40) . '`' : 'not a word',
+    ),
+  ];
+}
+
+/**
+ * Refuses a write to droost/droost.yml that names `site_settings`.
+ *
+ * The lever file is an ordinary file between runs, and `site_settings:
+ * agent` is one line. Without this an agent refused settings.php could write
+ * the line and try again, and the lever would be the agent's and not the
+ * operator's. So a write to the lever file whose own text names the key is
+ * refused, run or no run: the editor's content, a patch, or the shell
+ * command that writes the file. A file that already declares the key for
+ * the operator is protected whole, in enforcement_refusal_for().
+ *
+ * This is a wall against the obvious route and not a signature, as the
+ * bypass grant's is: a copy of a file prepared elsewhere, or a `git
+ * checkout` of a branch that carries the line, names nothing here. The
+ * lever shows in the diff, where every lever is reviewed.
+ *
+ * @param string $file
+ *   The path being written, absolute or project-relative.
+ * @param string $root
+ *   The project root.
+ * @param string $text
+ *   The text of the write: the tool call, or the command.
+ *
+ * @return string
+ *   A refusal message, or '' when this is not such a write.
+ */
+function site_settings_lever_refusal(string $file, string $root, string $text): string {
+  if (!str_contains($text, 'site_settings')) {
+    return '';
+  }
+  $path = normalised_path($file);
+  $rootPath = normalised_path($root);
+  $relative = str_starts_with($path, $rootPath) ? ltrim(substr($path, strlen($rootPath)), '/') : $path;
+  if ($relative !== 'droost/droost.yml' && resolved_relative($file, $root) !== 'droost/droost.yml') {
+    return '';
+  }
+
+  return 'That writes `site_settings` in droost/droost.yml: the setting that '
+    . 'says whether the agent may edit the site\'s settings.php. It is the '
+    . 'OPERATOR\'s to set, run or no run; an agent that sets it has given '
+    . 'itself the settings file. Tell the OPERATOR what the work needs in '
+    . 'settings.php: they add `site_settings: agent` themselves, or make the '
+    . 'change.';
+}
+
+/**
+ * Whether the package's YAML parser is loaded, loading it when it is not.
+ *
+ * This file carries no parser. The package's own (Symfony Yaml, through the
+ * autoloader beside the package) is loaded the first time a rule needs to
+ * read droost/droost.yml as YAML, and only then.
+ *
+ * @return bool
+ *   TRUE when `Yaml::parse()` can be called.
+ */
+function guard_yaml_parser(): bool {
+  if (!class_exists('Symfony\Component\Yaml\Yaml', FALSE)) {
+    foreach ([dirname(__DIR__, 2) . '/vendor/autoload.php', dirname(__DIR__, 4) . '/autoload.php'] as $autoload) {
+      if (is_file($autoload)) {
+        require_once $autoload;
+        break;
+      }
+    }
+  }
+
+  return class_exists('Symfony\Component\Yaml\Yaml');
+}
+
+/**
  * The project's walls and operator-only scripts, from droost/droost.yml.
  *
  * Read only when the file mentions either, because reading YAML needs a
@@ -9371,15 +9554,7 @@ function guard_project_rules(string $root): array {
   if ($text === '' || preg_match('/^(walls|operator_only)\s*:/m', $text) !== 1) {
     return $cache[$root] = $none;
   }
-  if (!class_exists('Symfony\Component\Yaml\Yaml', FALSE)) {
-    foreach ([dirname(__DIR__, 2) . '/vendor/autoload.php', dirname(__DIR__, 4) . '/autoload.php'] as $autoload) {
-      if (is_file($autoload)) {
-        require_once $autoload;
-        break;
-      }
-    }
-  }
-  if (!class_exists('Symfony\Component\Yaml\Yaml')) {
+  if (!guard_yaml_parser()) {
     return $cache[$root] = ['error' => 'no YAML parser beside the package'] + $none;
   }
   try {
