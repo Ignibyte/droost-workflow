@@ -29,7 +29,9 @@ project's rule files during a run, and edits to its own wiring
 (`.claude/settings.json`, and Codex's `.codex/hooks.json` and
 `.codex/config.toml`) and to the package (`tools/droost/`) at any time,
 as it refuses a new file the editor would make in the state directory (the
-spec is the one file there that is the agent's).
+spec is the one file there that is the agent's). It refuses the site's
+settings.php and the files it includes, unless the operator opened
+settings.php ([The site's settings.php](#the-sites-settingsphp)).
 And it refuses the operator's commands from the agent's shell, in every
 spelling (`droost workflow:<verb>` from any install path, the retired
 `droost-workflow <verb>`, and the colon spelling `droost:workflow:<verb>`),
@@ -247,6 +249,55 @@ the run was open, not the bytes it left. An edit made by hand after a run
 ended, and committed in the same commit as that run's work, is one change
 and reads as the run's. And `--since` has to be a commit the branch
 descends from: for a branch, where it left the main line.
+
+## The site's settings.php
+
+By default the guard refuses the agent every write to
+`sites/<site>/settings.php` and to the files it includes
+(`settings.local.php`, `settings.ddev.php`, `settings.droost.php`, any
+`settings.<name>.php`; F-199): they hold the database credentials and the
+hash salt. It refuses from the editor, the shell (a redirect, `sed -i`,
+`cp`, `rm`) and a `find` with an action, run or no run. `default.settings.php`
+is core's template and is not held.
+
+A project that edits settings.php as ordinary work says so in
+`droost/droost.yml`:
+
+```yaml
+site_settings: agent    # operator (the default) | agent
+```
+
+| `site_settings` | `settings.php` | the files it includes |
+|---|---|---|
+| absent, or `operator` | refused | refused |
+| `agent` | allowed, by every route | refused |
+| anything else, or a `droost.yml` that does not parse | refused, and the refusal says why | refused |
+
+`agent` opens the one file literally named `settings.php`. The files beside
+it stay the operator's: they carry the local credentials, and
+`settings.droost.php` is where the droost module's write gates are armed.
+The refusal under the default names the setting, so nobody has to find it.
+
+**The setting is the operator's.** `droost/droost.yml` is an ordinary file
+between runs, so the guard holds this one key apart: a write to the file
+that names `site_settings` is refused (the editor's content, a Codex patch,
+the shell command that writes it), and once the file says
+`site_settings: operator` the whole file is refused to the agent, run or no
+run. Write `site_settings: operator` to pin it. This is a wall against the
+obvious routes and not a signature: a copy of a file prepared elsewhere over
+a `droost.yml` that does not have the key, or a `git checkout` of a branch
+that carries it, names nothing the guard reads. The line shows in the diff,
+where every lever is reviewed.
+
+**What `agent` trusts the agent with.** settings.php can set anything the
+files it includes can. An agent that may edit it can change the database
+connection, the hash salt and the trusted hosts, and can write
+`$settings['droost']['allow_destructive'] = TRUE;` there: the droost module
+reads its write gates from `$settings['droost']` wherever it was set, so
+that line arms them as `settings.droost.php` does. The guard does not read
+what is written into settings.php. Set `agent` where the agent is trusted
+with that and the change is reviewed in the diff; leave the default where it
+is not.
 
 **Session transcripts are protected (F-401).** A Claude Code session
 transcript (`~/.claude/projects/**/*.jsonl`, or under `$CLAUDE_CONFIG_DIR`)

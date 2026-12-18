@@ -68,6 +68,7 @@ preset frozen into **this** run — a lever's meaning changes with it.
 | `walls` | | | `.levers.walls` | | | `guard-calls.jsonl` refusals citing the wall | |
 | `hooks` | | | `.levers.hooks` | | | `hook-calls.jsonl` | |
 | `operator_only` | | | `.levers.operator_only` | | | guard refusal of the script from the agent's shell | |
+| `site_settings` | | | `.levers.site_settings` | | | `guard-calls.jsonl`: a `protected-path` refusal of settings.php at `operator`, none at `agent` | |
 | — **gates** — | | | | | | | |
 | `phpcs` | | | `.levers.gates.phpcs` | | | `gate_results` | |
 | `phpstan` | | | ″ | | | ″ | |

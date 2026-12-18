@@ -281,6 +281,17 @@ gates:
 # operator_only:
 #   - droost/bin/tracker-writes
 
+# site_settings: who may edit the site's settings.php. `operator` (the
+# default) keeps it from the agent, as the guard always has; `agent` lets the
+# agent edit the file named settings.php under sites/<site>/. The files it
+# includes (settings.local.php, settings.ddev.php, settings.droost.php) stay
+# the operator's either way. This line is the operator's to write: the guard
+# refuses the agent a write to this file that names the key, and refuses it
+# the whole file once the key says `operator`. settings.php can set anything
+# those files can, droost's write gates (`$settings['droost']`) included, so
+# `agent` trusts the agent with them and review with the diff.
+# site_settings: agent
+
 # Where droost keeps its two stores, relative to the project (or absolute).
 # Omitted, both live in the state directory, droost/droost-workflow/.
 # storage:

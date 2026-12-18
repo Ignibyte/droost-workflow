@@ -103,6 +103,25 @@ final class GateFileContractTest extends WorkflowTestCase {
   }
 
   /**
+   * Who may edit settings.php is a lever: operator unless the file says agent.
+   */
+  public function testSiteSettingsIsOperatorUnlessTheFileSaysAgent(): void {
+    $this->assertSame('operator', WorkflowConfig::fromArray([], 'droost/droost.yml')->siteSettings);
+    $this->assertSame('operator', WorkflowConfig::fromArray(['site_settings' => 'operator'], 'droost/droost.yml')->siteSettings);
+    $this->assertSame('agent', WorkflowConfig::fromArray(['site_settings' => 'agent'], 'droost/droost.yml')->siteSettings);
+
+    foreach (['agents', 'Agent', TRUE, ['agent']] as $value) {
+      try {
+        WorkflowConfig::fromArray(['site_settings' => $value], 'droost/droost.yml');
+        $this->fail('Expected a refusal for ' . (string) json_encode($value));
+      }
+      catch (ConfigError $e) {
+        $this->assertStringContainsString('site_settings', $e->getMessage());
+      }
+    }
+  }
+
+  /**
    * The file's exit code is the verdict, and anything else is not a pass.
    */
   public function testExitCodesAreTheVerdict(): void {

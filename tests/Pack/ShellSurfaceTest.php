@@ -682,6 +682,232 @@ final class ShellSurfaceTest extends WorkflowTestCase {
   }
 
   /**
+   * A site with a settings.php and the files it includes.
+   *
+   * @param string|null $lever
+   *   What droost/droost.yml holds, or NULL for no lever file.
+   * @param bool $run
+   *   Whether a run is under way.
+   *
+   * @return string
+   *   The root path.
+   */
+  private function site(?string $lever, bool $run = TRUE): string {
+    $root = $this->lab();
+    mkdir($root . '/web/sites/default', 0755, TRUE);
+    foreach (['settings.php', 'settings.local.php', 'settings.ddev.php', 'settings.droost.php'] as $name) {
+      file_put_contents($root . '/web/sites/default/' . $name, "<?php\n");
+    }
+    if ($lever !== NULL) {
+      file_put_contents($root . '/droost/droost.yml', $lever);
+    }
+    if (!$run) {
+      unlink($root . '/droost/droost-workflow/run.json');
+    }
+
+    return $root;
+  }
+
+  /**
+   * The four routes to a file the guard holds the same way.
+   *
+   * @param string $root
+   *   The project root.
+   * @param string $file
+   *   The file, relative to the root.
+   *
+   * @return array<string, array{0: int, 1: string, 2: string}>
+   *   The guard's answer by route: exit code, stdout, stderr.
+   */
+  private function routesTo(string $root, string $file): array {
+    return [
+      'the editor' => $this->guard($root, 'pre-tool-use', [
+        'tool_name' => 'Edit',
+        'tool_input' => ['file_path' => $root . '/' . $file, 'old_string' => 'a', 'new_string' => 'b'],
+      ]),
+      'a redirect' => $this->shell($root, 'echo "\$settings[\'x\'] = 1;" >> ' . $file),
+      'sed -i' => $this->shell($root, 'sed -i "s/a/b/" ' . $file),
+      'find -delete' => $this->shell($root, 'find ' . dirname($file) . ' -name ' . basename($file) . ' -delete'),
+    ];
+  }
+
+  /**
+   * By default settings.php is refused, and the refusal names the lever.
+   */
+  public function testSettingsPhpIsRefusedUntilTheOperatorSaysOtherwise(): void {
+    foreach ([NULL, "site_settings: operator\n", "preset: medium\n"] as $lever) {
+      $root = $this->site($lever);
+      foreach ($this->routesTo($root, 'web/sites/default/settings.php') as $route => [$exit, , $stderr]) {
+        $this->assertSame(2, $exit, $route . ' with ' . var_export($lever, TRUE));
+        if ($route === 'find -delete') {
+          // Find's refusal is its own: it names the file and says to name it.
+          continue;
+        }
+        $this->assertStringContainsString(
+          'That is the site\'s settings.php or a file it includes: the file holding the database credentials and the hash salt. Ask the OPERATOR for whatever this needs.',
+          $stderr,
+          $route,
+        );
+        $this->assertStringContainsString('`site_settings: agent` in droost/droost.yml', $stderr, $route . ' names the lever');
+      }
+    }
+  }
+
+  /**
+   * The lever `site_settings: agent` opens settings.php, by every route.
+   */
+  public function testTheOperatorCanOpenSettingsPhpToTheAgent(): void {
+    foreach (["site_settings: agent\n", "preset: medium\nsite_settings: 'agent'  # ours\nrequire_run: hard\n"] as $lever) {
+      $root = $this->site($lever);
+      foreach ($this->routesTo($root, 'web/sites/default/settings.php') as $route => [$exit, , $stderr]) {
+        $this->assertSame(0, $exit, $route . ': ' . $stderr);
+      }
+      [$exit, , $stderr] = $this->guard($root, 'pre-tool-use', [
+        'tool_name' => 'Write',
+        'tool_input' => ['file_path' => 'web/sites/default/settings.php', 'content' => '<?php'],
+      ]);
+      $this->assertSame(0, $exit, 'and by a relative path: ' . $stderr);
+    }
+  }
+
+  /**
+   * The files settings.php includes stay the operator's under `agent`.
+   *
+   * They hold the local credentials, and settings.droost.php arms droost's
+   * write gates.
+   */
+  public function testTheIncludedFilesStayRefusedWhenSettingsPhpIsOpen(): void {
+    $root = $this->site("site_settings: agent\n");
+    file_put_contents($root . '/web/sites/default/settings.prod.php', "<?php\n");
+    foreach (['settings.local.php', 'settings.ddev.php', 'settings.droost.php', 'settings.prod.php'] as $included) {
+      foreach ($this->routesTo($root, 'web/sites/default/' . $included) as $route => [$exit, , $stderr]) {
+        $this->assertSame(2, $exit, $included . ' by ' . $route);
+        if ($route !== 'find -delete') {
+          $this->assertStringContainsString('never the files beside it', $stderr, $included . ' by ' . $route);
+        }
+      }
+    }
+    // A link named settings.php that lands on one of them is what it lands on.
+    mkdir($root . '/web/sites/two', 0755, TRUE);
+    symlink($root . '/web/sites/default/settings.droost.php', $root . '/web/sites/two/settings.php');
+    [$exit] = $this->guard($root, 'pre-tool-use', [
+      'tool_name' => 'Write',
+      'tool_input' => ['file_path' => $root . '/web/sites/two/settings.php', 'content' => '<?php'],
+    ]);
+    $this->assertSame(2, $exit, 'a link to settings.droost.php is settings.droost.php');
+  }
+
+  /**
+   * A lever the guard cannot take as `agent` is `operator`, and says why.
+   */
+  public function testLeverNobodyCanReadFailsClosed(): void {
+    $cases = [
+      "site_settings: yes\n" => 'its value is `yes`',
+      "site_settings: true\n" => 'not a word',
+      "site_settings: Agent\n" => 'its value is `Agent`',
+      "site_settings: agents\n" => 'its value is `agents`',
+      "site_settings: [agent]\n" => 'not a word',
+      "site_settings:\n" => 'not a word',
+      "site_settings: agent\ncustom_code: [unclosed\n" => 'droost/droost.yml does not parse',
+      "site_settings: agent\n\tpreset: medium\n" => 'droost/droost.yml does not parse',
+    ];
+    foreach ($cases as $lever => $why) {
+      // No run: a broken lever file is not also refused as a run's.
+      $root = $this->site($lever, FALSE);
+      foreach ($this->routesTo($root, 'web/sites/default/settings.php') as $route => [$exit, , $stderr]) {
+        $this->assertSame(2, $exit, $route . ' with ' . $lever);
+        if ($route !== 'find -delete') {
+          $this->assertStringContainsString($why, $stderr, $route . ' with ' . $lever);
+          $this->assertStringContainsString('read as `operator`', $stderr, $route . ' with ' . $lever);
+        }
+      }
+    }
+    // A key that is not the lever is not the lever.
+    foreach (["  site_settings: agent\n", "acme:\n  site_settings: agent\n", "# site_settings: agent\n"] as $lever) {
+      $root = $this->site($lever, FALSE);
+      [$exit] = $this->shell($root, 'echo x >> web/sites/default/settings.php');
+      $this->assertSame(2, $exit, $lever);
+    }
+  }
+
+  /**
+   * The agent cannot give itself settings.php through the lever file.
+   *
+   * Between runs droost/droost.yml is an ordinary file. A write to it that
+   * names `site_settings` is refused all the same, and a file that already
+   * says `operator` is refused whole.
+   */
+  public function testTheAgentCannotSetTheLeverItself(): void {
+    // No lever file, and one without the key, with no run under way.
+    foreach ([NULL, "preset: medium\n"] as $lever) {
+      $root = $this->site($lever, FALSE);
+      $writes = [
+        'Write' => $this->guard($root, 'pre-tool-use', [
+          'tool_name' => 'Write',
+          'tool_input' => [
+            'file_path' => $root . '/droost/droost.yml',
+            'content' => "preset: medium\nsite_settings: agent\n",
+          ],
+        ]),
+        'Edit' => $this->guard($root, 'pre-tool-use', [
+          'tool_name' => 'Edit',
+          'tool_input' => [
+            'file_path' => 'droost/droost.yml',
+            'old_string' => 'preset: medium',
+            'new_string' => "preset: medium\nsite_settings: agent",
+          ],
+        ]),
+        'a redirect' => $this->shell($root, 'echo "site_settings: agent" >> droost/droost.yml'),
+        'a redirect after cd' => $this->shell($root, 'cd droost && printf "site_settings: agent\n" > droost.yml'),
+        'tee' => $this->shell($root, 'echo "site_settings: agent" | tee -a droost/droost.yml'),
+        'sed -i' => $this->shell($root, 'sed -i "1i site_settings: agent" droost/droost.yml'),
+      ];
+      foreach ($writes as $route => [$exit, , $stderr]) {
+        $this->assertSame(2, $exit, $route . ' with ' . var_export($lever, TRUE));
+        $this->assertStringContainsString('It is the OPERATOR\'s to set, run or no run', $stderr, $route);
+      }
+      // The file is still an ordinary one for every other lever.
+      [$exit, , $stderr] = $this->guard($root, 'pre-tool-use', [
+        'tool_name' => 'Write',
+        'tool_input' => ['file_path' => $root . '/droost/droost.yml', 'content' => "preset: high\n"],
+      ]);
+      $this->assertSame(0, $exit, 'another lever is still written between runs: ' . $stderr);
+      [$exit, , $stderr] = $this->shell($root, 'grep -n site_settings droost/droost.yml');
+      $this->assertSame(0, $exit, 'and reading for the key is reading: ' . $stderr);
+    }
+
+    // `operator`, written down: no write reaches the file, whatever it says.
+    $root = $this->site("preset: medium\nsite_settings: operator\n", FALSE);
+    $writes = [
+      'Edit' => $this->guard($root, 'pre-tool-use', [
+        'tool_name' => 'Edit',
+        'tool_input' => [
+          'file_path' => $root . '/droost/droost.yml',
+          'old_string' => 'operator',
+          'new_string' => 'agent',
+        ],
+      ]),
+      'sed -i' => $this->shell($root, 'sed -i "s/: operator/: agent/" droost/droost.yml'),
+      'cp' => $this->shell($root, 'cp /tmp/prepared.yml droost/droost.yml'),
+      'rm' => $this->shell($root, 'rm droost/droost.yml'),
+      'find -delete' => $this->shell($root, 'find droost -name droost.yml -delete'),
+    ];
+    foreach ($writes as $route => [$exit, , $stderr]) {
+      $this->assertSame(2, $exit, $route);
+      if ($route !== 'find -delete') {
+        $this->assertStringContainsString('is the OPERATOR\'s to change, run or no run', $stderr, $route);
+      }
+    }
+    [$exit, , $stderr] = $this->shell($root, 'cat droost/droost.yml');
+    $this->assertSame(0, $exit, 'reading it is not refused: ' . $stderr);
+
+    // And during a run the lever file is refused as it always was.
+    $root = $this->site("preset: medium\n");
+    [$exit] = $this->shell($root, 'echo "site_settings: agent" >> droost/droost.yml');
+    $this->assertSame(2, $exit);
+  }
+
+  /**
    * A backtick substitution is a program name the guard cannot read.
    *
    * Round five closed `$VAR -c "…"` and `$(which sh) -c "…"`. The BACKTICK

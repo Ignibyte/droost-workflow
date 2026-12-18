@@ -498,6 +498,21 @@ final class ConfigError extends \RuntimeException {
   }
 
   /**
+   * A site_settings that is neither operator nor agent.
+   *
+   * @param string $source
+   *   The document label.
+   * @param string $holder
+   *   The offending value.
+   *
+   * @return self
+   *   The error.
+   */
+  public static function unknownSiteSettings(string $source, string $holder): self {
+    return new self($source, sprintf('unknown site_settings "%s" (known: operator, agent)', $holder));
+  }
+
+  /**
    * A `tests` block naming anything but `ask`.
    *
    * @param string $source
